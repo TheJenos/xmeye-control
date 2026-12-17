@@ -5,7 +5,14 @@ from __future__ import annotations
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
+from .const import (
+    CONF_DETECTION,
+    CONF_DETECTION_THRESHOLD,
+    DEFAULT_DETECTION_THRESHOLD,
+)
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
+from .detection import MotionDetection
+from .mirage import async_get_detector
 from .services import async_register_services
 from .views import XmeyeRecordingView
 
@@ -27,10 +34,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> boo
     entry.runtime_data = coordinator
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
+    if entry.options.get(CONF_DETECTION, False):
+        _async_setup_detection(hass, entry)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     async_register_services(hass)
     hass.http.register_view(XmeyeRecordingView(hass))
     return True
+
+
+def _async_setup_detection(hass: HomeAssistant, entry: XmeyeConfigEntry) -> None:
+    """Check snapshots for people and vehicles when motion is reported."""
+    detection = MotionDetection(
+        hass,
+        entry.runtime_data,
+        async_get_detector(hass),
+        entry.options.get(CONF_DETECTION_THRESHOLD, DEFAULT_DETECTION_THRESHOLD),
+    )
+    entry.runtime_data.detection = detection
+    entry.async_on_unload(detection.async_shutdown)
+    # The first start installs and downloads Mirage; setup must not wait for it.
+    entry.async_create_background_task(
+        hass, detection.async_prepare(), "xmeye detection start"
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> bool:

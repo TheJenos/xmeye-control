@@ -12,8 +12,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import CONF_SKIP_EMPTY_CHANNELS
+from .const import CONF_SKIP_EMPTY_CHANNELS, DETECT_LABELS
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
+from .detection import MotionDetection
 from .entity import XmeyeChannelEntity
 
 
@@ -32,6 +33,11 @@ async def async_setup_entry(
         entities.append(XmeyeRecordingSensor(coordinator, cam["channel"]))
         entities.append(XmeyeOnlineSensor(coordinator, cam["channel"]))
         entities.append(XmeyeMotionSensor(coordinator, cam["channel"]))
+        if (detection := coordinator.detection) is not None:
+            entities.extend(
+                XmeyeDetectionSensor(coordinator, detection, cam["channel"], label)
+                for label in DETECT_LABELS
+            )
     async_add_entities(entities)
 
 
@@ -108,3 +114,40 @@ class XmeyeMotionSensor(XmeyeChannelEntity, BinarySensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Expose the raw event name the device reported."""
         return {"channel": self._channel, "event": self._alarm.get("event")}
+
+
+class XmeyeDetectionSensor(XmeyeChannelEntity, BinarySensorEntity):
+    """On for a while after Mirage saw a person or vehicle on this channel.
+
+    Off only means that nothing was recognised. The alarm sensor remains the
+    one that reports motion, so a miss here never hides an alarm.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.OCCUPANCY
+
+    def __init__(
+        self,
+        coordinator: XmeyeCoordinator,
+        detection: MotionDetection,
+        channel: int,
+        label: str,
+    ) -> None:
+        """Initialise for ``label`` on ``channel``."""
+        super().__init__(coordinator, channel, f"detected_{label}")
+        self._detection = detection
+        self._label = label
+        self._attr_translation_key = f"detected_{label}"
+        self._attr_translation_placeholders = {"channel": self.channel_title}
+
+    @property
+    def is_on(self) -> bool:
+        """Whether one was seen recently."""
+        return self._detection.confidence(self._channel, self._label) is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose how certain the detection is, to help choose the cutoff."""
+        return {
+            "channel": self._channel,
+            "confidence": self._detection.confidence(self._channel, self._label),
+        }

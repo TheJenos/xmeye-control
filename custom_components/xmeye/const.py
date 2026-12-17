@@ -19,6 +19,8 @@ CONF_TALK_CHANNEL: Final = "talk_channel"
 CONF_SKIP_EMPTY_CHANNELS: Final = "skip_empty_channels"
 CONF_CAMERA_SPEAKERS: Final = "camera_speakers"
 CONF_PTZ_PRESET_COUNT: Final = "ptz_preset_count"
+CONF_DETECTION: Final = "detection"
+CONF_DETECTION_THRESHOLD: Final = "detection_threshold"
 
 # Which channels get their own speaker entity, so TTS can target one camera.
 CAMERA_SPEAKERS_IP: Final = "ip_cameras"
@@ -30,6 +32,15 @@ DEFAULT_CAMERA_SPEAKERS: Final = CAMERA_SPEAKERS_IP
 # so a preset selector's option list is just this many numbered slots. 0
 # disables the selector, for recorders with no PTZ camera attached.
 DEFAULT_PTZ_PRESET_COUNT: Final = 8
+
+# What Mirage is asked to tell apart when the recorder reports motion.
+DETECT_PERSON: Final = "person"
+DETECT_VEHICLE: Final = "vehicle"
+DETECT_LABELS: Final = (DETECT_PERSON, DETECT_VEHICLE)
+
+# Below 0.3 Mirage reports nothing at all; see MODEL_CONFIDENCE in the worker.
+MIN_DETECTION_THRESHOLD: Final = 0.3
+DEFAULT_DETECTION_THRESHOLD: Final = 0.4
 
 # How audio reaches one specific camera.
 #   direct  — open a session to the camera's own IP and use its speaker

@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import timedelta
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -22,6 +22,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DEFAULT_TIMEOUT, DOMAIN
 from .dvrip import DvripAuthError, DvripClient, DvripError, safe_call
+
+if TYPE_CHECKING:
+    from .detection import MotionDetection
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,6 +60,9 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
     """
 
     config_entry: XmeyeConfigEntry
+
+    # Set when person and vehicle detection is switched on in the options.
+    detection: MotionDetection | None = None
 
     def __init__(self, hass: HomeAssistant, entry: XmeyeConfigEntry) -> None:
         """Initialise the coordinator from a config entry."""
@@ -130,6 +136,8 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
             "event": info.get("Event"),
         }
         self.async_set_updated_data(self.data)
+        if state == "Start" and self.detection is not None:
+            self.detection.async_motion_started(channel)
 
     async def async_shutdown(self) -> None:
         """Close the connection when the entry unloads."""

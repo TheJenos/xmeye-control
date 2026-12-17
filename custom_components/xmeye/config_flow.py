@@ -28,6 +28,8 @@ from .const import (
     CAMERA_SPEAKERS_IP,
     CAMERA_SPEAKERS_NONE,
     CONF_CAMERA_SPEAKERS,
+    CONF_DETECTION,
+    CONF_DETECTION_THRESHOLD,
     CONF_PTZ_PRESET_COUNT,
     CONF_RTSP_PORT,
     CONF_RTSP_TEMPLATE,
@@ -35,6 +37,7 @@ from .const import (
     CONF_STREAM,
     CONF_TALK_CHANNEL,
     DEFAULT_CAMERA_SPEAKERS,
+    DEFAULT_DETECTION_THRESHOLD,
     DEFAULT_PORT,
     DEFAULT_PTZ_PRESET_COUNT,
     DEFAULT_RTSP_PORT,
@@ -43,6 +46,7 @@ from .const import (
     DEFAULT_STREAM,
     DEFAULT_USERNAME,
     DOMAIN,
+    MIN_DETECTION_THRESHOLD,
 )
 from .coordinator import XmeyeConfigEntry
 from .dvrip import DvripAuthError, DvripClient, DvripError
@@ -226,6 +230,19 @@ class XmeyeOptionsFlow(OptionsFlow):
                     ),
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(min=0, max=255, mode="box")
+                ),
+                vol.Optional(
+                    CONF_DETECTION, default=options.get(CONF_DETECTION, False)
+                ): bool,
+                vol.Optional(
+                    CONF_DETECTION_THRESHOLD,
+                    default=options.get(
+                        CONF_DETECTION_THRESHOLD, DEFAULT_DETECTION_THRESHOLD
+                    ),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=MIN_DETECTION_THRESHOLD, max=0.9, step=0.05, mode="slider"
+                    )
                 ),
             }
         )

@@ -21,7 +21,7 @@ The headline feature: **your DVR becomes a Home Assistant speaker.** Point
 | --- | --- |
 | `camera` | One per channel — JPEG snapshots over DVRIP, live video over RTSP |
 | `media_player` | The recorder's speaker, **plus one per camera** — all driven over the OPTalk backchannel |
-| `binary_sensor` | Per-channel *recording* and *signal* |
+| `binary_sensor` | Per-channel *recording*, *signal* and *alarm*, plus optional *person* and *vehicle* |
 | `sensor` | Per-channel bitrate; device uptime; storage total / free / used |
 | `button` | Reboot |
 
@@ -73,6 +73,8 @@ number to identify the device.
 | Talk channel | -1 | -1 = the recorder's own speaker output |
 | Speakers for individual cameras | IP cameras only | Also *every channel in use*, or *none* |
 | Hide unused channels | on | Skip channels with no camera attached |
+| Detect people and vehicles | off | Experimental, see [below](#person-and-vehicle-detection-experimental) |
+| Detection cutoff | 0.4 | How certain a detection must be, 0.3 to 0.9 |
 
 The default RTSP template is Xiongmai's stock path:
 
@@ -164,6 +166,52 @@ Commands: `DirectionUp` / `Down` / `Left` / `Right` (plus the four diagonals),
 `ZoomTile` / `ZoomWide`, `FocusNear` / `FocusFar`, `IrisSmall` / `IrisLarge`,
 `SetPreset` / `GotoPreset` / `ClearPreset`, `StartTour` / `StopTour`.
 
+## Person and vehicle detection (experimental)
+
+Switch on **Detect people and vehicles** in the options and each camera gets a
+*person* and a *vehicle* sensor. When the recorder reports motion, up to three
+snapshots are checked by [Mirage](https://cactuscompute.com/blog/mirage), a small
+vision model that runs on your Home Assistant machine. Pictures are not uploaded.
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.nvr_driveway_person
+    to: "on"
+actions:
+  - action: notify.notify
+    data:
+      message: Someone is at the driveway.
+```
+
+A sensor stays on for 30 seconds after the last detection. Its `confidence`
+attribute helps you choose a cutoff.
+
+**Do not rely on this as a security alarm.** *Off* means nothing was recognised,
+not that nobody is there; the *alarm* sensor still reports every motion event.
+In a test on 285 public photos, using a cutoff of 0.3:
+
+| | Day | Night |
+| --- | --- | --- |
+| Person, near or mid-distance | 36 of 40 | 37 of 40 |
+| Person, far away | 15 of 20 | 13 of 20 |
+| Vehicle | 15 of 20 | 18 of 20 |
+
+The default of 0.4 gives fewer false detections but misses more. In the dark,
+animals are sometimes taken for people. Infrared pictures of people were not
+part of the test.
+
+What it needs:
+
+- A recorder that pushes alarms. If the *alarm* sensor never turns on, this will
+  not either.
+- Home Assistant 2025.5 or newer, on 64-bit Intel/AMD or ARM.
+- About 23 MB of downloads plus a few Python packages, fetched the first time you
+  switch it on, and about 175 MB of memory while it is active.
+
+Mirage runs in a separate process, so a crash there does not affect Home
+Assistant. Its usage reporting is switched off.
+
 ## Other services
 
 ```yaml
@@ -210,8 +258,8 @@ behind a lock, because DVRIP matches replies to requests purely by arrival order
 
 ## Known limits
 
-- **No motion/alarm push.** The device can push alarm events on the same socket;
-  this integration polls instead. Alarm entities are the obvious next addition.
+- **Alarms depend on the firmware.** The *alarm* sensor needs the device to push
+  alarm events over the control connection, which not every model does.
 - **Uptime units vary.** `DeviceRunTime` is minutes on the firmware this was
   built against, but Xiongmai is not consistent across OEMs.
 - **Talk is one-way.** Home Assistant → device only. There is no audio return.
