@@ -10,8 +10,8 @@ import voluptuous as vol
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import HomeAssistant, ServiceResponse, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -28,13 +28,16 @@ from .const import (
     DEFAULT_RTSP_TEMPLATE,
     DEFAULT_STREAM,
     DEFAULT_USERNAME,
+    DOMAIN,
     PTZ_COMMANDS,
+    SERVICE_DESCRIBE,
     SERVICE_PTZ,
     SERVICE_PTZ_STOP,
 )
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
 from .dvrip import DvripError
 from .entity import XmeyeChannelEntity
+from .mirage import DetectorError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +71,12 @@ async def async_setup_entry(
         SERVICE_PTZ_STOP,
         {vol.Required(ATTR_COMMAND): vol.In(PTZ_COMMANDS)},
         "async_ptz_stop",
+    )
+    platform.async_register_entity_service(
+        SERVICE_DESCRIBE,
+        None,
+        "async_describe",
+        supports_response=SupportsResponse.OPTIONAL,
     )
 
 
@@ -167,3 +176,21 @@ class XmeyeCamera(XmeyeChannelEntity, Camera):
             raise HomeAssistantError(
                 f"Stopping PTZ {command} failed on {self.entity_id}: {err}"
             ) from err
+
+    async def async_describe(self) -> ServiceResponse:
+        """Describe what the camera shows right now."""
+        detection = self.coordinator.detection
+        if detection is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="detection_disabled"
+            )
+        try:
+            description = await detection.async_describe(self._channel)
+        except (DetectorError, DvripError, TimeoutError) as err:
+            raise HomeAssistantError(
+                f"Could not describe {self.entity_id}: {err or type(err).__name__}"
+            ) from err
+        return {
+            "description": description.text,
+            "captured": description.captured.isoformat(),
+        }

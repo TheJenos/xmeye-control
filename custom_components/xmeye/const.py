@@ -63,6 +63,7 @@ ALAW_TRANSCODE_TIMEOUT: Final = 60
 
 SERVICE_PTZ: Final = "ptz"
 SERVICE_PTZ_STOP: Final = "ptz_stop"
+SERVICE_DESCRIBE: Final = "describe"
 SERVICE_SET_TIME: Final = "set_time"
 SERVICE_SET_CHANNEL_TITLE: Final = "set_channel_title"
 SERVICE_SEARCH_RECORDINGS: Final = "search_recordings"

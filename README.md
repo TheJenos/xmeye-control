@@ -22,7 +22,7 @@ The headline feature: **your DVR becomes a Home Assistant speaker.** Point
 | `camera` | One per channel — JPEG snapshots over DVRIP, live video over RTSP |
 | `media_player` | The recorder's speaker, **plus one per camera** — all driven over the OPTalk backchannel |
 | `binary_sensor` | Per-channel *recording*, *signal* and *alarm*, plus optional *person* and *vehicle* |
-| `sensor` | Per-channel bitrate; device uptime; storage total / free / used |
+| `sensor` | Per-channel bitrate and, optionally, a *description* of the picture; device uptime; storage total / free / used |
 | `button` | Reboot |
 
 Plus services for PTZ, renaming channels, setting the device clock and searching
@@ -73,7 +73,7 @@ number to identify the device.
 | Talk channel | -1 | -1 = the recorder's own speaker output |
 | Speakers for individual cameras | IP cameras only | Also *every channel in use*, or *none* |
 | Hide unused channels | on | Skip channels with no camera attached |
-| Detect people and vehicles | off | Experimental, see [below](#person-and-vehicle-detection-experimental) |
+| Describe cameras and detect people and vehicles | off | Experimental, see [below](#descriptions-and-detection-experimental) |
 | Detection cutoff | 0.4 | How certain a detection must be, 0.3 to 0.9 |
 
 The default RTSP template is Xiongmai's stock path:
@@ -166,12 +166,13 @@ Commands: `DirectionUp` / `Down` / `Left` / `Right` (plus the four diagonals),
 `ZoomTile` / `ZoomWide`, `FocusNear` / `FocusFar`, `IrisSmall` / `IrisLarge`,
 `SetPreset` / `GotoPreset` / `ClearPreset`, `StartTour` / `StopTour`.
 
-## Person and vehicle detection (experimental)
+## Descriptions and detection (experimental)
 
-Switch on **Detect people and vehicles** in the options and each camera gets a
-*person* and a *vehicle* sensor. When the recorder reports motion, up to three
-snapshots are checked by [Mirage](https://cactuscompute.com/blog/mirage), a small
-vision model that runs on your Home Assistant machine. Pictures are not uploaded.
+Switch on **Describe cameras and detect people and vehicles** in the options and
+each camera gets a *person*, a *vehicle* and a *description* sensor. When the
+recorder reports motion, up to three snapshots are checked by
+[Mirage](https://cactuscompute.com/blog/mirage), a small vision model that runs on
+your Home Assistant machine. Pictures are not uploaded.
 
 ```yaml
 triggers:
@@ -181,11 +182,33 @@ triggers:
 actions:
   - action: notify.notify
     data:
-      message: Someone is at the driveway.
+      message: "Driveway: {{ states('sensor.nvr_driveway_description') }}"
 ```
 
-A sensor stays on for 30 seconds after the last detection. Its `confidence`
-attribute helps you choose a cutoff.
+The person and vehicle sensors stay on for 30 seconds after the last detection.
+Their `confidence` attribute helps you choose a cutoff.
+
+### Descriptions
+
+A description reads like *Person in white shirt, white car, tree. Street, night.*
+It is made when Home Assistant starts and after each motion event, from
+snapshots rather than continuously from the video; the `captured` attribute says
+when. To refresh one yourself, for example from an automation that runs every ten
+minutes:
+
+```yaml
+action: xmeye.describe
+target:
+  entity_id: camera.driveway
+response_variable: seen # seen["camera.driveway"].description
+```
+
+Descriptions are in English. **They are often wrong, by day as well as at night.**
+In a look at 20 random test photos, about half named the main subject correctly;
+others took sheep for an elephant or a bus for a train. Treat them as a hint, and
+do not automate on their wording.
+
+### How reliable it is
 
 **Do not rely on this as a security alarm.** *Off* means nothing was recognised,
 not that nobody is there; the *alarm* sensor still reports every motion event.
@@ -201,10 +224,10 @@ The default of 0.4 gives fewer false detections but misses more. In the dark,
 animals are sometimes taken for people. Infrared pictures of people were not
 part of the test.
 
-What it needs:
+### What it needs
 
-- A recorder that pushes alarms. If the *alarm* sensor never turns on, this will
-  not either.
+- A recorder that pushes alarms. If the *alarm* sensor never turns on, the person
+  and vehicle sensors will not either; `xmeye.describe` still works.
 - Home Assistant 2025.5 or newer, on 64-bit Intel/AMD or ARM.
 - About 23 MB of downloads plus a few Python packages, fetched the first time you
   switch it on, and about 175 MB of memory while it is active.

@@ -65,6 +65,12 @@ ptz_stop:
       selector:
         text:
 
+describe:
+  target:
+    entity:
+      integration: xmeye
+      domain: camera
+
 set_time:
   fields:
     device_id:

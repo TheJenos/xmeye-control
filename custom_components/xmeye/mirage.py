@@ -1,16 +1,14 @@
-"""Manage the Mirage worker process and interpret what it sees."""
+"""Manage the Mirage worker process."""
 
 from __future__ import annotations
 
 import asyncio
 from asyncio.subprocess import DEVNULL, PIPE, Process
-from collections.abc import Iterable
 import contextlib
 import json
 import logging
 import os
 from pathlib import Path
-import re
 import struct
 import sys
 import time
@@ -21,7 +19,8 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.singleton import singleton
 from homeassistant.requirements import RequirementsNotFound, async_process_requirements
 
-from .const import DETECT_PERSON, DETECT_VEHICLE, DOMAIN
+from .analysis import Analysis, SeenObject
+from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,52 +38,13 @@ RETRY_DELAY = 300
 # The worker holds about 175 MB, so it is not kept around when nothing moves.
 IDLE_TIMEOUT = 600
 
-# Mirage names objects in free text, so names are matched on whole words.
-_WORDS = {
-    DETECT_PERSON: "person people man men woman women boy girl child children kid "
-    "baby toddler pedestrian human worker cyclist rider driver passenger walker "
-    "runner hiker skier snowboarder skateboarder surfer swimmer player athlete "
-    "spectator audience crowd performer dancer singer musician soldier officer "
-    "policeman guard couple family",
-    DETECT_VEHICLE: "car truck van bus buses motorcycle motorbike moped scooter "
-    "bicycle bike vehicle automobile suv sedan hatchback pickup tractor taxi cab "
-    "minivan minibus lorry rickshaw ambulance trailer",
-}
-_LABELS = {word: label for label, words in _WORDS.items() for word in words.split()}
-# "bus stop sign" is not a bus and "car poster" is not a car.
-_NOT_REAL = {"sign", "stop", "toy", "stuffed", "statue", "poster", "seat"}
-
 
 class DetectorError(Exception):
     """Mirage could not be started, or could not read a picture."""
 
 
-def label_for(name: str) -> str | None:
-    """Map a detected object's name to a label, or None if it is neither.
-
-    The last matching word wins, so "bike rider" is a person. Parts such as
-    "car door" count as the vehicle they belong to.
-    """
-    words = re.findall(r"[a-z]+", name.lower())
-    if _NOT_REAL.intersection(words):
-        return None
-    for word in reversed(words):
-        if label := _LABELS.get(word) or _LABELS.get(word.removesuffix("s")):
-            return label
-    return None
-
-
-def best_scores(objects: Iterable[tuple[str, float]]) -> dict[str, float]:
-    """Reduce detected objects to the highest score per label."""
-    best: dict[str, float] = {}
-    for name, score in objects:
-        if label := label_for(name):
-            best[label] = max(best.get(label, 0.0), score)
-    return best
-
-
 class MirageDetector:
-    """Finds people and vehicles in pictures, one picture at a time."""
+    """Recognises what is in pictures, one picture at a time."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialise without starting anything."""
@@ -100,8 +60,8 @@ class MirageDetector:
             await self._ensure_started()
             self._schedule_stop()
 
-    async def async_detect(self, image: bytes) -> dict[str, float]:
-        """Return the best score for each label seen in an encoded image."""
+    async def async_analyse(self, image: bytes) -> Analysis:
+        """Return what is in an encoded image."""
         async with self._lock:
             process = await self._ensure_started()
             try:
@@ -110,7 +70,9 @@ class MirageDetector:
                 self._schedule_stop()
         if "error" in answer:
             raise DetectorError(f"Mirage could not read the picture: {answer['error']}")
-        return best_scores(answer["objects"])
+        return Analysis(
+            [SeenObject(*seen) for seen in answer["objects"]], answer["scene"]
+        )
 
     async def _request(self, process: Process, image: bytes) -> dict[str, Any]:
         """Send one picture and wait for its answer."""

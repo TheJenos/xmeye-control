@@ -16,18 +16,22 @@ import pytest
 
 pytest.importorskip("homeassistant")
 
-from custom_components.xmeye import binary_sensor, detection, mirage
+from custom_components.xmeye import binary_sensor, detection, mirage, sensor
+from custom_components.xmeye.analysis import Analysis, SeenObject, label_for
+from custom_components.xmeye.camera import XmeyeCamera
 from custom_components.xmeye.coordinator import XmeyeCoordinator, XmeyeData
 from custom_components.xmeye.detection import MotionDetection
 from custom_components.xmeye.dvrip import DvripError
-from custom_components.xmeye.mirage import (
-    DetectorError,
-    MirageDetector,
-    best_scores,
-    label_for,
-)
+from custom_components.xmeye.mirage import DetectorError, MirageDetector
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.requirements import RequirementsNotFound
+
+
+def seen(**scores: float) -> Analysis:
+    """Build an analysis from object names and scores."""
+    return Analysis([SeenObject(name, score) for name, score in scores.items()])
+
 
 CAMERA = {"channel": 0, "title": "Driveway", "type": "ip", "online": True}
 
@@ -58,7 +62,8 @@ class Mirage:
         if text == "corrupt":
             raise ValueError("cannot identify image")
         pairs = [part.split("=") for part in text.split(",") if part]
-        return {"objects": [{"name": n, "score": float(s)} for n, s in pairs]}
+        objects = [{"name": n, "score": float(s)} for n, s in pairs]
+        return {"scene": {"setting": "street"}, "objects": objects}
 """
 FAKE_FETCH = """
 MIRAGE = "mirage"
@@ -125,17 +130,70 @@ def test_names_are_matched_on_whole_words(name: str, label: str | None) -> None:
 
 
 def test_the_best_score_per_label_wins() -> None:
-    objects = [("man", 0.4), ("person", 0.7), ("tree", 0.9), ("woman", 0.5)]
-    assert best_scores(objects) == {"person": 0.7}
+    analysis = seen(man=0.4, person=0.7, tree=0.9, woman=0.5)
+    assert analysis.scores == {"person": 0.7}
+
+
+STREET = {"setting": "street", "time_of_day": "night", "atmosphere": "cold"}
+
+
+@pytest.mark.parametrize(
+    ("objects", "scene", "text"),
+    [
+        (
+            [("man", 0.6, {"clothing": "white shirt, cap"}), ("car", 0.5, {})],
+            STREET,
+            "Person in white shirt, cap, car. Street, night.",
+        ),
+        # People come first and are counted, whatever they are called.
+        (
+            [
+                ("tree", 0.9, {"color": "green"}),
+                ("car", 0.8, {"color": "white"}),
+                ("person", 0.5, {}),
+                ("woman", 0.5, {}),
+            ],
+            {},
+            "2 people, white car, tree.",
+        ),
+        ([("bus", 0.5, {}), ("bus", 0.6, {})], {}, "Bus ×2."),  # noqa: RUF001
+        # Below the cutoff, and the clock printed on the picture.
+        (
+            [("person", 0.35, {}), ("text overlay", 0.9, {}), ("logo", 0.9, {})],
+            STREET,
+            "Nothing recognised. Street, night.",
+        ),
+        ([("girl", 0.5, {})], {}, "Child."),
+        # The model is not obliged to send text.
+        ([("person", 0.5, {"clothing": ["hat"]})], {"setting": 3}, "Person."),
+        (
+            [],
+            {"setting": "night", "time_of_day": "night"},
+            "Nothing recognised. Night.",
+        ),
+    ],
+)
+def test_descriptions(objects: list[Any], scene: dict[str, Any], text: str) -> None:
+    analysis = Analysis([SeenObject(*item) for item in objects], scene)
+    assert analysis.describe(0.4) == text
+
+
+def test_a_description_always_fits_in_a_state() -> None:
+    many = [SeenObject(f"{'very ' * 20}odd thing {n}", 0.9) for n in range(4)]
+    text = Analysis(many, STREET).describe(0.4)
+    assert len(text) <= 255
+    assert text.endswith("Street, night.")
+
+    long = SeenObject("person", 0.9, {"clothing": "long coat " * 60})
+    assert len(Analysis([long], STREET).describe(0.4)) == 255
 
 
 async def test_the_worker_answers_several_pictures(detector: MirageDetector) -> None:
-    assert await detector.async_detect(b"car=0.8,person=0.5") == {
-        "vehicle": 0.8,
-        "person": 0.5,
-    }
+    analysis = await detector.async_analyse(b"car=0.8,person=0.5")
+    assert analysis.scores == {"vehicle": 0.8, "person": 0.5}
+    assert analysis.scene == {"setting": "street"}
     process = detector._process
-    assert await detector.async_detect(b"") == {}
+    assert (await detector.async_analyse(b"")).objects == []
     assert detector._process is process
 
 
@@ -143,9 +201,9 @@ async def test_a_bad_picture_does_not_stop_the_worker(
     detector: MirageDetector,
 ) -> None:
     with pytest.raises(DetectorError, match="cannot identify image"):
-        await detector.async_detect(b"corrupt")
+        await detector.async_analyse(b"corrupt")
     process = detector._process
-    assert await detector.async_detect(b"car=0.8") == {"vehicle": 0.8}
+    assert (await detector.async_analyse(b"car=0.8")).scores == {"vehicle": 0.8}
     assert detector._process is process
 
 
@@ -153,8 +211,8 @@ async def test_a_crash_is_contained_and_recovered_from(
     detector: MirageDetector,
 ) -> None:
     with pytest.raises(DetectorError, match="stopped unexpectedly"):
-        await detector.async_detect(b"crash")
-    assert await detector.async_detect(b"car=0.8") == {"vehicle": 0.8}
+        await detector.async_analyse(b"crash")
+    assert (await detector.async_analyse(b"car=0.8")).scores == {"vehicle": 0.8}
 
 
 async def test_a_hanging_worker_is_killed(
@@ -165,7 +223,7 @@ async def test_a_hanging_worker_is_killed(
     assert process is not None
     monkeypatch.setattr(mirage, "DETECT_TIMEOUT", 0.2)
     with pytest.raises(DetectorError, match="did not answer"):
-        await detector.async_detect(b"hang")
+        await detector.async_analyse(b"hang")
     await asyncio.wait_for(process.wait(), 5)
 
 
@@ -173,13 +231,13 @@ async def test_a_cancelled_request_cannot_answer_the_next_one(
     detector: MirageDetector,
 ) -> None:
     await detector.async_prepare()
-    task = asyncio.create_task(detector.async_detect(b"person=0.9"))
+    task = asyncio.create_task(detector.async_analyse(b"person=0.9"))
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert await detector.async_detect(b"car=0.8") == {"vehicle": 0.8}
+    assert (await detector.async_analyse(b"car=0.8")).scores == {"vehicle": 0.8}
 
 
 async def test_an_idle_worker_is_stopped(
@@ -198,14 +256,14 @@ async def test_a_failed_start_is_reported_once_and_not_retried_at_once(
 ) -> None:
     (fake_cactus / "broken").touch()
     with pytest.raises(DetectorError, match="no engine for this machine"):
-        await detector.async_detect(b"")
+        await detector.async_analyse(b"")
     (fake_cactus / "broken").unlink()
     with pytest.raises(DetectorError, match="failed to start recently"):
-        await detector.async_detect(b"")
+        await detector.async_analyse(b"")
     assert caplog.text.count("Mirage did not start") == 1
 
     detector._retry_at = 0
-    assert await detector.async_detect(b"car=0.8") == {"vehicle": 0.8}
+    assert (await detector.async_analyse(b"car=0.8")).scores == {"vehicle": 0.8}
 
 
 async def test_a_failed_install_is_a_detector_error(
@@ -252,9 +310,16 @@ class FakeDetector:
 
     def __init__(self, *answers: dict[str, float]) -> None:
         self.answers = list(answers)
+        self.fail = False
 
-    async def async_detect(self, image: bytes) -> dict[str, float]:
-        return self.answers.pop(0) if self.answers else {}
+    async def async_prepare(self) -> None:
+        if self.fail:
+            raise DetectorError("no engine")
+
+    async def async_analyse(self, image: bytes) -> Analysis:
+        if self.fail:
+            raise DetectorError("no engine")
+        return seen(**(self.answers.pop(0) if self.answers else {}))
 
 
 class FakeCoordinator:
@@ -319,7 +384,6 @@ async def test_motion_turns_on_only_what_was_seen(watch: Any) -> None:
     # The vehicle was below the cutoff of 0.4.
     assert [s.is_on for s in sensors] == [True, False]
     assert sensors[0].extra_state_attributes["confidence"] == 0.7
-    assert coordinator.updates == 1
     coordinator.detection.async_shutdown()
 
 
@@ -359,7 +423,8 @@ async def test_a_detection_expires(watch: Any, monkeypatch: pytest.MonkeyPatch) 
     assert coordinator.detection.confidence(0, "person") == 0.6
     await asyncio.sleep(0.2)
     assert coordinator.detection.confidence(0, "person") is None
-    assert coordinator.updates == 2
+    # The description outlives the detection.
+    assert coordinator.detection.description(0).text == "Person."
 
 
 async def test_a_failed_snapshot_leaves_the_alarm_alone(watch: Any) -> None:
@@ -382,7 +447,84 @@ async def test_sensors_exist_only_when_switched_on(watch: Any, enabled: bool) ->
     await binary_sensor.async_setup_entry(None, entry, added.extend)
     found = [e for e in added if isinstance(e, binary_sensor.XmeyeDetectionSensor)]
     assert len(found) == (2 if enabled else 0)
+    await sensor.async_setup_entry(None, entry, added.extend)
+    found = [e for e in added if isinstance(e, sensor.XmeyeDescriptionSensor)]
+    assert len(found) == (1 if enabled else 0)
     assert len({e.unique_id for e in added}) == len(added)
+
+
+async def test_an_emptier_picture_does_not_replace_who_was_seen(watch: Any) -> None:
+    coordinator = watch({"tree": 0.9}, {"person": 0.6}, {"tree": 0.9})
+    coordinator.alarm("Start")
+    await coordinator.settle()
+    assert coordinator.client.snapshots == 3
+    assert coordinator.detection.description(0).text == "Person."
+
+    # The next motion starts afresh.
+    coordinator.alarm("Start")
+    coordinator.alarm("Stop")
+    await coordinator.settle()
+    assert coordinator.detection.description(0).text == "Nothing recognised."
+    coordinator.detection.async_shutdown()
+
+
+async def test_a_detection_never_comes_before_its_description(watch: Any) -> None:
+    """A notification sent on detection must not quote the previous picture."""
+    coordinator = watch({"person": 0.6})
+    states: list[tuple[bool, str]] = []
+    coordinator.async_update_listeners = lambda: states.append(
+        (
+            coordinator.detection.confidence(0, "person") is not None,
+            coordinator.detection.description(0).text,
+        )
+    )
+    coordinator.alarm("Start")
+    coordinator.alarm("Stop")
+    await coordinator.settle()
+    assert states == [(False, "Person."), (True, "Person.")]
+    coordinator.detection.async_shutdown()
+
+
+async def test_every_online_camera_is_described_at_the_start(watch: Any) -> None:
+    coordinator = watch({"person": 0.6})
+    coordinator.data.cameras.append({**CAMERA, "channel": 1, "online": False})
+    await coordinator.detection.async_prepare()
+    assert coordinator.client.snapshots == 1
+    assert coordinator.detection.description(0).text == "Person."
+    assert coordinator.detection.description(1) is None
+    # A restart is not motion, so it must not trigger anyone's automation.
+    assert coordinator.detection.confidence(0, "person") is None
+
+
+async def test_a_failed_start_describes_nothing(watch: Any) -> None:
+    coordinator = watch()
+    coordinator.detection._detector.fail = True
+    await coordinator.detection.async_prepare()
+    assert coordinator.client.snapshots == 0
+
+
+async def test_the_description_sensor_says_how_old_it_is(watch: Any) -> None:
+    coordinator = watch({"car": 0.6})
+    entity = sensor.XmeyeDescriptionSensor(coordinator, coordinator.detection, 0)
+    assert entity.native_value is None
+    assert entity.extra_state_attributes["captured"] is None
+    await coordinator.detection.async_describe(0)
+    assert entity.native_value == "Car."
+    assert entity.extra_state_attributes["captured"] is not None
+
+
+async def test_a_camera_can_be_described_on_demand(watch: Any) -> None:
+    coordinator = watch({"car": 0.6})
+    camera = XmeyeCamera(coordinator, 0)
+    assert (await camera.async_describe())["description"] == "Car."
+
+    coordinator.client.fail = True
+    with pytest.raises(HomeAssistantError, match="timed out"):
+        await camera.async_describe()
+
+    coordinator.detection = None
+    with pytest.raises(ServiceValidationError):
+        await camera.async_describe()
 
 
 async def test_motion_without_detection_takes_no_snapshots(watch: Any) -> None:

@@ -47,7 +47,7 @@
           "camera_speakers": "Speakers for individual cameras",
           "skip_empty_channels": "Hide unused channels",
           "ptz_preset_count": "PTZ presets per camera",
-          "detection": "Detect people and vehicles (experimental)",
+          "detection": "Describe cameras and detect people and vehicles (experimental)",
           "detection_threshold": "Detection cutoff"
         },
         "data_description": {
@@ -56,7 +56,7 @@
           "camera_speakers": "Creates an extra speaker entity per camera so text-to-speech can target one camera instead of the whole recorder.",
           "skip_empty_channels": "Do not create entities for channels with no camera attached.",
           "ptz_preset_count": "How many numbered presets to offer per camera in the preset selector. Set to 0 to remove the selector, e.g. for recorders with no PTZ camera.",
-          "detection": "When the recorder reports motion, checks snapshots for people and vehicles on this computer. Switching it on downloads about 23 MB, plus the Python packages it needs, and uses about 175 MB of memory while active. Do not rely on it as a security alarm.",
+          "detection": "When the recorder reports motion, checks snapshots on this computer for people and vehicles, and describes what each camera shows. Switching it on downloads about 23 MB, plus the Python packages it needs, and uses about 175 MB of memory while active. Do not rely on it as a security alarm.",
           "detection_threshold": "How certain a detection must be. Raise it if you get false detections, lower it if people or vehicles are missed."
         }
       }
@@ -92,6 +92,9 @@
     "sensor": {
       "bitrate": {
         "name": "{channel} bitrate"
+      },
+      "description": {
+        "name": "{channel} description"
       },
       "uptime": {
         "name": "Uptime"
@@ -158,6 +161,10 @@
         }
       }
     },
+    "describe": {
+      "name": "Describe camera",
+      "description": "Takes a snapshot, describes what the camera shows right now and updates its description sensor."
+    },
     "set_time": {
       "name": "Set device clock",
       "description": "Sets the device's internal clock.",
@@ -214,6 +221,9 @@
     }
   },
   "exceptions": {
+    "detection_disabled": {
+      "message": "Switch on descriptions and detection in the XMEye options first."
+    },
     "device_not_found": {
       "message": "No device found with id {device_id}."
     },

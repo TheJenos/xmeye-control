@@ -21,6 +21,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import CONF_SKIP_EMPTY_CHANNELS
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
+from .detection import MotionDetection
 from .entity import XmeyeChannelEntity, XmeyeEntity
 
 
@@ -53,11 +54,14 @@ async def async_setup_entry(
         XmeyeStorageSensor(coordinator, "storage_free"),
         XmeyeStorageUsedSensor(coordinator),
     ]
-    entities.extend(
-        XmeyeBitrateSensor(coordinator, cam["channel"])
-        for cam in coordinator.data.cameras
-        if not skip_empty or cam["type"] != "empty"
-    )
+    for cam in coordinator.data.cameras:
+        if skip_empty and cam["type"] == "empty":
+            continue
+        entities.append(XmeyeBitrateSensor(coordinator, cam["channel"]))
+        if (detection := coordinator.detection) is not None:
+            entities.append(
+                XmeyeDescriptionSensor(coordinator, detection, cam["channel"])
+            )
     async_add_entities(entities)
 
 
@@ -79,6 +83,35 @@ class XmeyeBitrateSensor(XmeyeChannelEntity, SensorEntity):
     def native_value(self) -> int | None:
         """The channel's current bitrate."""
         return self.channel_data.get("bitrate")
+
+
+class XmeyeDescriptionSensor(XmeyeChannelEntity, SensorEntity):
+    """A short description of what one channel showed most recently."""
+
+    _attr_translation_key = "description"
+
+    def __init__(
+        self, coordinator: XmeyeCoordinator, detection: MotionDetection, channel: int
+    ) -> None:
+        """Initialise for ``channel``."""
+        super().__init__(coordinator, channel, "description")
+        self._detection = detection
+        self._attr_translation_placeholders = {"channel": self.channel_title}
+
+    @property
+    def native_value(self) -> str | None:
+        """The description, or None before the first one."""
+        description = self._detection.description(self._channel)
+        return description.text if description else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose when the picture was taken, since nothing may have moved since."""
+        description = self._detection.description(self._channel)
+        return {
+            "channel": self._channel,
+            "captured": description.captured.isoformat() if description else None,
+        }
 
 
 class XmeyeUptimeSensor(XmeyeEntity, SensorEntity):

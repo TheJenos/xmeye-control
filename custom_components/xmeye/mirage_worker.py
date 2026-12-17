@@ -58,15 +58,21 @@ def _serve(source: BinaryIO, replies: BinaryIO) -> None:
         try:
             result = model.describe(
                 image,
-                sections=["objects"],
-                fields=["bbox", "score"],
+                sections=["scene", "objects"],
+                fields=["bbox", "score", "description"],
                 conf=MODEL_CONFIDENCE,
             )
-            objects = [[o["name"], o["score"]] for o in result.get("objects", [])]
+            answer = {
+                "scene": result.get("scene") or {},
+                "objects": [
+                    [seen["name"], seen["score"], seen.get("description") or {}]
+                    for seen in result.get("objects", [])
+                ],
+            }
         except Exception as err:  # noqa: BLE001 - reported to the parent
             reply({"error": f"{type(err).__name__}: {err}"})
         else:
-            reply({"objects": objects})
+            reply(answer)
 
 
 def main() -> None:

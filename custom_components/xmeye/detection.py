@@ -1,16 +1,20 @@
-"""Look for people and vehicles when the recorder reports motion."""
+"""Check what is in the picture when the recorder reports motion."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
 import contextlib
+from dataclasses import dataclass
+from datetime import datetime
 import logging
 from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
+from .analysis import Analysis
 from .dvrip import DvripError
 from .mirage import DetectorError, MirageDetector
 
@@ -31,6 +35,14 @@ SNAPSHOT_TIMEOUT = 20
 HOLD_SECONDS = 30
 
 
+@dataclass(frozen=True, slots=True)
+class Description:
+    """What a channel looked like at one moment."""
+
+    text: str
+    captured: datetime
+
+
 class MotionDetection:
     """What was seen on each channel of one device."""
 
@@ -49,15 +61,35 @@ class MotionDetection:
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._scores: dict[tuple[int, str], float] = {}
         self._timers: dict[tuple[int, str], Callable[[], None]] = {}
+        self._descriptions: dict[int, Description] = {}
 
     def confidence(self, channel: int, label: str) -> float | None:
         """Return the score of a current detection, or None without one."""
         return self._scores.get((channel, label))
 
+    def description(self, channel: int) -> Description | None:
+        """Return the latest description of a channel, if there is one."""
+        return self._descriptions.get(channel)
+
     async def async_prepare(self) -> None:
-        """Get Mirage ready; a failure has already been logged."""
-        with contextlib.suppress(DetectorError):
+        """Get Mirage ready and describe every channel once.
+
+        Without that the descriptions would stay empty until something moves.
+        """
+        with contextlib.suppress(DetectorError):  # already logged
             await self._detector.async_prepare()
+            for camera in self._coordinator.data.cameras:
+                if camera.get("online"):
+                    with contextlib.suppress(DvripError, TimeoutError):
+                        await self.async_describe(camera["channel"])
+
+    async def async_describe(self, channel: int) -> Description:
+        """Describe what a channel shows right now.
+
+        This does not touch the person and vehicle sensors, which are about
+        motion. Raises DetectorError, DvripError or TimeoutError.
+        """
+        return self._set_description(channel, await self._async_look(channel))
 
     @callback
     def async_motion_started(self, channel: int) -> None:
@@ -78,18 +110,23 @@ class MotionDetection:
         self._timers.clear()
         self._scores.clear()
 
+    async def _async_look(self, channel: int) -> Analysis:
+        """Take a snapshot of a channel and analyse it."""
+        client = await self._coordinator.async_ensure_connected()
+        async with asyncio.timeout(SNAPSHOT_TIMEOUT):
+            image = await client.snapshot(channel)
+        return await self._detector.async_analyse(image)
+
     async def _async_check(self, channel: int) -> None:
         """Check snapshots of a channel while its motion lasts."""
+        recognised = False
         for attempt in range(MAX_SNAPSHOTS):
             if attempt:
                 await asyncio.sleep(SNAPSHOT_INTERVAL)
                 if not self._coordinator.data.motion.get(channel, {}).get("active"):
                     return
             try:
-                client = await self._coordinator.async_ensure_connected()
-                async with asyncio.timeout(SNAPSHOT_TIMEOUT):
-                    image = await client.snapshot(channel)
-                scores = await self._detector.async_detect(image)
+                analysis = await self._async_look(channel)
             except (DetectorError, DvripError, TimeoutError) as err:
                 _LOGGER.debug(
                     "%s: could not check channel %s: %s",
@@ -98,15 +135,33 @@ class MotionDetection:
                     err or type(err).__name__,
                 )
                 return
-            self._record(channel, scores)
+            scores = {
+                label: score
+                for label, score in analysis.scores.items()
+                if score >= self._threshold
+            }
+            # Once someone has been seen, an emptier picture later in the same
+            # motion must not replace the description of them.
+            if scores or not recognised:
+                self._set_description(channel, analysis)
+            recognised = recognised or bool(scores)
+            # Last, so that an automation started by a detection finds the
+            # description that goes with it.
+            if scores:
+                self._record(channel, scores)
+
+    @callback
+    def _set_description(self, channel: int, analysis: Analysis) -> Description:
+        """Store a description and update its sensor."""
+        description = Description(analysis.describe(self._threshold), dt_util.utcnow())
+        self._descriptions[channel] = description
+        self._coordinator.async_update_listeners()
+        return description
 
     @callback
     def _record(self, channel: int, scores: dict[str, float]) -> None:
-        """Store the detections that are certain enough and hold them."""
-        changed = False
+        """Turn on the sensors for what was seen and hold them for a while."""
         for label, score in scores.items():
-            if score < self._threshold:
-                continue
             key = (channel, label)
             if cancel := self._timers.pop(key, None):
                 cancel()
@@ -119,6 +174,4 @@ class MotionDetection:
                 self._coordinator.async_update_listeners()
 
             self._timers[key] = async_call_later(self._hass, HOLD_SECONDS, expire)
-            changed = True
-        if changed:
-            self._coordinator.async_update_listeners()
+        self._coordinator.async_update_listeners()
