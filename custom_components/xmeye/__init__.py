@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 
 from .const import (
+    CONF_DESCRIPTION_INTERVAL,
     CONF_DETECTION,
     CONF_DETECTION_THRESHOLD,
+    CONF_SEEN_CHANNELS,
+    DEFAULT_DESCRIPTION_INTERVAL,
     DEFAULT_DETECTION_THRESHOLD,
 )
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
@@ -32,7 +35,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> boo
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
+
+    @callback
+    def remember_channels() -> None:
+        """Store which channels have shown video, so they stay known.
+
+        Once set up, this also reloads the entry, which adds the entities of a
+        camera that was plugged in later.
+        """
+        seen = sorted(coordinator.client.seen_channels)
+        if seen != entry.data.get(CONF_SEEN_CHANNELS, []):
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_SEEN_CHANNELS: seen}
+            )
+
+    # Before the listener below, as these channels are about to be set up.
+    remember_channels()
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    entry.async_on_unload(coordinator.async_add_listener(remember_channels))
 
     if entry.options.get(CONF_DETECTION, False):
         _async_setup_detection(hass, entry)
@@ -50,12 +70,13 @@ def _async_setup_detection(hass: HomeAssistant, entry: XmeyeConfigEntry) -> None
         entry.runtime_data,
         async_get_detector(hass),
         entry.options.get(CONF_DETECTION_THRESHOLD, DEFAULT_DETECTION_THRESHOLD),
+        entry.options.get(CONF_DESCRIPTION_INTERVAL, DEFAULT_DESCRIPTION_INTERVAL),
     )
     entry.runtime_data.detection = detection
     entry.async_on_unload(detection.async_shutdown)
     # The first start installs and downloads Mirage; setup must not wait for it.
     entry.async_create_background_task(
-        hass, detection.async_prepare(), "xmeye detection start"
+        hass, detection.async_run(), "xmeye descriptions"
     )
 
 

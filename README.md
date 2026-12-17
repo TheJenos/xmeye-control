@@ -191,10 +191,9 @@ Their `confidence` attribute helps you choose a cutoff.
 ### Descriptions
 
 A description reads like *Person in white shirt, white car, tree. Street, night.*
-It is made when Home Assistant starts and after each motion event, from
-snapshots rather than continuously from the video; the `captured` attribute says
-when. To refresh one yourself, for example from an automation that runs every ten
-minutes:
+It is made from a snapshot when Home Assistant starts, after each motion event and
+every five minutes; change that with **Describe every** in the options. The
+`captured` attribute says when. To refresh one yourself:
 
 ```yaml
 action: xmeye.describe

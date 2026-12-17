@@ -48,15 +48,17 @@
           "skip_empty_channels": "Hide unused channels",
           "ptz_preset_count": "PTZ presets per camera",
           "detection": "Describe cameras and detect people and vehicles (experimental)",
+          "description_interval": "Describe every",
           "detection_threshold": "Detection cutoff"
         },
         "data_description": {
           "rtsp_template": "Placeholders: {host}, {rtsp_port}, {username}, {password}, {channel} (1-based), {stream}. Only change this if live video does not work.",
           "talk_channel": "-1 sends audio to the device's own speaker output, which is what most firmware supports. Set a channel number only if your device routes talk per camera.",
           "camera_speakers": "Creates an extra speaker entity per camera so text-to-speech can target one camera instead of the whole recorder.",
-          "skip_empty_channels": "Do not create entities for channels with no camera attached.",
+          "skip_empty_channels": "Do not create entities for channels that have never shown video. They are added by themselves once a camera is plugged in.",
           "ptz_preset_count": "How many numbered presets to offer per camera in the preset selector. Set to 0 to remove the selector, e.g. for recorders with no PTZ camera.",
           "detection": "When the recorder reports motion, checks snapshots on this computer for people and vehicles, and describes what each camera shows. Switching it on downloads about 23 MB, plus the Python packages it needs, and uses about 175 MB of memory while active. Do not rely on it as a security alarm.",
+          "description_interval": "How often to describe each camera when nothing is reported. 0 describes cameras only at startup and on motion. Each description keeps a small computer busy for several seconds.",
           "detection_threshold": "How certain a detection must be. Raise it if you get false detections, lower it if people or vehicles are missed."
         }
       }

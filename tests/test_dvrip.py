@@ -62,6 +62,15 @@ class FakeDevice:
         # Simulates a device that drops the connection partway through a
         # snapshot, instead of ever completing the JPEG.
         self.drop_connection_on_snapshot = False
+        # Simulates a recorder that answers a snapshot only after the client
+        # gave up on it: the reply is sent ahead of the next one.
+        self.late_snapshot = False
+        self.owed = b""
+        # What WorkState reports per channel.
+        self.channel_state = [
+            {"Bitrate": 1024, "Record": True},
+            {"Bitrate": 0, "Record": False},
+        ]
 
     async def start(self) -> None:
         """Listen on an ephemeral loopback port."""
@@ -110,6 +119,10 @@ class FakeDevice:
                     writer.close()
                     return
                 reply = self._reply(cmd, payload)
+                if cmd == CMD_SNAP and self.late_snapshot:
+                    self.owed = reply
+                    continue
+                reply, self.owed = self.owed + reply, b""
                 if reply:
                     writer.write(reply)
                     await writer.drain()
@@ -179,10 +192,7 @@ class FakeDevice:
                 {
                     "Ret": 100,
                     "WorkState": {
-                        "ChannelState": [
-                            {"Bitrate": 1024, "Record": True},
-                            {"Bitrate": 0, "Record": False},
-                        ]
+                        "ChannelState": self.channel_state,
                     },
                 },
             )
@@ -304,6 +314,40 @@ async def test_list_cameras_merges_sources(device: FakeDevice) -> None:
     assert second["ip"] is None
     assert second["type"] == "empty"
     assert second["username"] == ""
+
+
+async def test_an_empty_slot_marked_as_recording_is_empty(device: FakeDevice) -> None:
+    """Only video proves there is a camera, and it may pause after that."""
+    empty = {"Bitrate": 0, "Record": True}
+    device.channel_state = [{"Bitrate": 900, "Record": True}, empty]
+    client = await connect(device)
+    try:
+        assert (await client.list_cameras())[1]["type"] == "empty"
+        assert client.seen_channels == {0}
+
+        device.channel_state = [empty, {"Bitrate": 500, "Record": True}]
+        assert (await client.list_cameras())[1]["online"] is True
+
+        # A still picture drops the bitrate to 0 on a camera that works.
+        device.channel_state = [empty, empty]
+        camera = (await client.list_cameras())[1]
+        assert (camera["type"], camera["online"]) == ("analog", True)
+    finally:
+        await client.close()
+
+
+async def test_a_late_snapshot_does_not_shift_the_replies(device: FakeDevice) -> None:
+    """Each reply must still go to the request it belongs to."""
+    client = await connect(device)
+    client.timeout = 0.2
+    device.late_snapshot = True
+    try:
+        with pytest.raises(DvripError, match="timed out"):
+            await client.snapshot(0)
+        assert await client.channel_titles() == ["Front", "Back"]
+        assert "ChannelState" in await client.work_state()
+    finally:
+        await client.close()
 
 
 async def test_snapshot_reassembles_across_frames(device: FakeDevice) -> None:

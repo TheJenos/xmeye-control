@@ -29,7 +29,8 @@ MAX_SNAPSHOTS = 3
 SNAPSHOT_INTERVAL = 3
 # Snapshots wait their turn behind recording downloads. One that arrives much
 # later no longer shows what set off the alarm.
-SNAPSHOT_TIMEOUT = 20
+# Long enough for a snapshot to time out and the live video to be tried instead.
+SNAPSHOT_TIMEOUT = 30
 # Analysis can finish after the motion has, so a detection is held for a while
 # rather than tied to the alarm.
 HOLD_SECONDS = 30
@@ -52,16 +53,23 @@ class MotionDetection:
         coordinator: XmeyeCoordinator,
         detector: MirageDetector,
         threshold: float,
+        interval: float = 0,
     ) -> None:
-        """Initialise with nothing detected."""
+        """Initialise with nothing detected.
+
+        ``interval`` is the number of minutes between descriptions without
+        motion, or 0 to describe every channel only at the start.
+        """
         self._hass = hass
         self._coordinator = coordinator
         self._detector = detector
         self._threshold = threshold
+        self._interval = interval
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._scores: dict[tuple[int, str], float] = {}
         self._timers: dict[tuple[int, str], Callable[[], None]] = {}
         self._descriptions: dict[int, Description] = {}
+        self._failing: set[int] = set()
 
     def confidence(self, channel: int, label: str) -> float | None:
         """Return the score of a current detection, or None without one."""
@@ -71,17 +79,40 @@ class MotionDetection:
         """Return the latest description of a channel, if there is one."""
         return self._descriptions.get(channel)
 
-    async def async_prepare(self) -> None:
-        """Get Mirage ready and describe every channel once.
+    async def async_run(self) -> None:
+        """Describe every channel now, and again after each interval.
 
-        Without that the descriptions would stay empty until something moves.
+        Motion alone is not enough: many recorders never report any.
         """
-        with contextlib.suppress(DetectorError):  # already logged
-            await self._detector.async_prepare()
-            for camera in self._coordinator.data.cameras:
-                if camera.get("online"):
-                    with contextlib.suppress(DvripError, TimeoutError):
-                        await self.async_describe(camera["channel"])
+        while True:
+            with contextlib.suppress(DetectorError):  # already logged
+                await self._detector.async_prepare()
+                await self._async_describe_all()
+            if not self._interval:
+                return
+            await asyncio.sleep(self._interval * 60)
+
+    async def _async_describe_all(self) -> None:
+        """Describe each channel that has video and is not being checked."""
+        for camera in list(self._coordinator.data.cameras):
+            channel = camera["channel"]
+            task = self._tasks.get(channel)
+            if not camera.get("online") or (task is not None and not task.done()):
+                continue
+            try:
+                await self.async_describe(channel)
+            except (DetectorError, DvripError, TimeoutError) as err:
+                # Reported once, not again every interval.
+                log = _LOGGER.debug if channel in self._failing else _LOGGER.warning
+                log(
+                    "%s: could not describe channel %s: %s",
+                    self._coordinator.host,
+                    channel + 1,
+                    err or type(err).__name__,
+                )
+                self._failing.add(channel)
+            else:
+                self._failing.discard(channel)
 
     async def async_describe(self, channel: int) -> Description:
         """Describe what a channel shows right now.
@@ -112,9 +143,8 @@ class MotionDetection:
 
     async def _async_look(self, channel: int) -> Analysis:
         """Take a snapshot of a channel and analyse it."""
-        client = await self._coordinator.async_ensure_connected()
         async with asyncio.timeout(SNAPSHOT_TIMEOUT):
-            image = await client.snapshot(channel)
+            image = await self._coordinator.async_snapshot(channel)
         return await self._detector.async_analyse(image)
 
     async def _async_check(self, channel: int) -> None:

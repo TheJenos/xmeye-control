@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from urllib.parse import quote
 
 import voluptuous as vol
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
-from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform
@@ -20,14 +18,7 @@ from .const import (
     ATTR_DURATION,
     ATTR_PRESET,
     ATTR_STEP,
-    CONF_RTSP_PORT,
-    CONF_RTSP_TEMPLATE,
     CONF_SKIP_EMPTY_CHANNELS,
-    CONF_STREAM,
-    DEFAULT_RTSP_PORT,
-    DEFAULT_RTSP_TEMPLATE,
-    DEFAULT_STREAM,
-    DEFAULT_USERNAME,
     DOMAIN,
     PTZ_COMMANDS,
     SERVICE_DESCRIBE,
@@ -108,33 +99,15 @@ class XmeyeCamera(XmeyeChannelEntity, Camera):
         }
 
     async def stream_source(self) -> str | None:
-        """Build the RTSP URL for this channel from the configured template."""
-        entry = self.coordinator.config_entry
-        template = entry.options.get(CONF_RTSP_TEMPLATE, DEFAULT_RTSP_TEMPLATE)
-        try:
-            return template.format(
-                host=self.coordinator.host,
-                rtsp_port=entry.options.get(CONF_RTSP_PORT, DEFAULT_RTSP_PORT),
-                username=quote(entry.data.get(CONF_USERNAME, DEFAULT_USERNAME)),
-                password=quote(entry.data.get(CONF_PASSWORD, "")),
-                # The RTSP path numbers channels from 1, DVRIP from 0.
-                channel=self._channel + 1,
-                stream=entry.options.get(CONF_STREAM, DEFAULT_STREAM),
-            )
-        except (KeyError, IndexError):
-            _LOGGER.error(
-                "Invalid RTSP template %r — check the integration options",
-                template,
-            )
-            return None
+        """Return the RTSP URL of this channel."""
+        return self.coordinator.rtsp_url(self._channel)
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Grab a JPEG still over DVRIP (OPSNAP)."""
+        """Grab a JPEG still."""
         try:
-            client = await self.coordinator.async_ensure_connected()
-            return await client.snapshot(self._channel)
+            return await self.coordinator.async_snapshot(self._channel)
         except DvripError as err:
             _LOGGER.debug(
                 "%s: snapshot on channel %s failed: %s",

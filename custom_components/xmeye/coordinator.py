@@ -6,8 +6,11 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import timedelta
 import logging
+import shlex
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
+from homeassistant.components.ffmpeg import async_get_image
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
@@ -20,8 +23,27 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DEFAULT_PORT, DEFAULT_SCAN_INTERVAL, DEFAULT_TIMEOUT, DOMAIN
-from .dvrip import DvripAuthError, DvripClient, DvripError, safe_call
+from .const import (
+    CONF_RTSP_PORT,
+    CONF_RTSP_TEMPLATE,
+    CONF_SEEN_CHANNELS,
+    CONF_STREAM,
+    DEFAULT_PORT,
+    DEFAULT_RTSP_PORT,
+    DEFAULT_RTSP_TEMPLATE,
+    DEFAULT_SCAN_INTERVAL,
+    DEFAULT_STREAM,
+    DEFAULT_TIMEOUT,
+    DEFAULT_USERNAME,
+    DOMAIN,
+)
+from .dvrip import (
+    DvripAuthError,
+    DvripClient,
+    DvripConnectionError,
+    DvripError,
+    safe_call,
+)
 
 if TYPE_CHECKING:
     from .detection import MotionDetection
@@ -77,7 +99,10 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
             password=entry.data.get(CONF_PASSWORD, ""),
             timeout=DEFAULT_TIMEOUT,
         )
+        self.client.seen_channels.update(entry.data.get(CONF_SEEN_CHANNELS, []))
         self.client.set_alarm_callback(self._handle_alarm_event)
+        # Channels the recorder takes no snapshots of; see async_snapshot().
+        self._stream_only: set[int] = set()
         self._connect_lock = asyncio.Lock()
 
         super().__init__(
@@ -118,6 +143,54 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
                 "%s: logged in (%d channels)", self.host, self.client.channel_count
             )
             return self.client
+
+    def rtsp_url(self, channel: int) -> str | None:
+        """Build a channel's RTSP URL from the configured template."""
+        entry = self.config_entry
+        template = entry.options.get(CONF_RTSP_TEMPLATE, DEFAULT_RTSP_TEMPLATE)
+        try:
+            return template.format(
+                host=self.host,
+                rtsp_port=entry.options.get(CONF_RTSP_PORT, DEFAULT_RTSP_PORT),
+                username=quote(entry.data.get(CONF_USERNAME, DEFAULT_USERNAME)),
+                password=quote(entry.data.get(CONF_PASSWORD, "")),
+                # The RTSP path numbers channels from 1, DVRIP from 0.
+                channel=channel + 1,
+                stream=entry.options.get(CONF_STREAM, DEFAULT_STREAM),
+            )
+        except (KeyError, IndexError):
+            _LOGGER.error(
+                "Invalid RTSP template %r — check the integration options",
+                template,
+            )
+            return None
+
+    async def async_snapshot(self, channel: int) -> bytes:
+        """Take a still of a channel, from its live video if need be.
+
+        Some recorders never answer a snapshot request for some channels. Each
+        attempt blocks the connection until it times out, so such a channel goes
+        straight to the live video from then on, for as long as that works.
+        """
+        if channel not in self._stream_only:
+            client = await self.async_ensure_connected()
+            try:
+                return await client.snapshot(channel)
+            except DvripConnectionError:
+                raise
+            except DvripError as err:
+                _LOGGER.debug("%s: %s, trying the live video", self.host, err)
+                self._stream_only.add(channel)
+        url = self.rtsp_url(channel)
+        image = url and await async_get_image(
+            self.hass, f"-rtsp_transport tcp -i {shlex.quote(url)}"
+        )
+        if not image:
+            self._stream_only.discard(channel)
+            raise DvripError(
+                f"no snapshot and no still from the live video on channel {channel}"
+            )
+        return image
 
     def _handle_alarm_event(self, info: dict[str, Any]) -> None:
         """Update a channel's alarm state as soon as the device reports one.

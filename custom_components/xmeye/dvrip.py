@@ -200,12 +200,18 @@ class DvripClient:
         self.session = 0
         self.channel_count = 0
         self.device_info: dict[str, Any] = {}
+        # Channels that have shown video at least once; see list_cameras().
+        self.seen_channels: set[int] = set()
 
         self._seq = 0
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._waiters: list[asyncio.Future[dict[str, Any]]] = []
+        # What the current request expects back, and the reply ids of requests
+        # that timed out on this connection and may still be answered.
+        self._expected: tuple[int, str] = (0, "")
+        self._late: set[int] = set()
         self._collector: Callable[[bytes], None] | None = None
         self._collector_fail: Callable[[BaseException], None] | None = None
         self._alarm_callback: Callable[[dict[str, Any]], None] | None = None
@@ -236,6 +242,7 @@ class DvripClient:
                 f"cannot connect to {self.host}:{self.port}: {err}"
             ) from err
 
+        self._late.clear()
         self._reader_task = asyncio.create_task(self._read_loop())
 
     async def close(self) -> None:
@@ -299,7 +306,7 @@ class DvripClient:
                 elif self._collector is not None:
                     self._collector(payload)
                 else:
-                    self._deliver(payload)
+                    self._deliver(cmd, payload)
         except asyncio.CancelledError:
             raise
         except (asyncio.IncompleteReadError, OSError) as err:
@@ -308,9 +315,30 @@ class DvripClient:
             _LOGGER.exception("%s: reader loop failed", self.host)
             self._fail_waiters(DvripConnectionError(str(err)))
 
-    def _deliver(self, payload: bytes) -> None:
+    def _is_late(self, cmd: int, text: str) -> bool:
+        """Whether a frame answers a request that was already given up on.
+
+        Replies are matched by arrival order, so taking a late one for the
+        current request would shift every following reply by one. Only ids that
+        are actually owed are checked, as firmwares may number replies their
+        own way.
+        """
+        if cmd not in self._late:
+            return False
+        expected_cmd, expected_name = self._expected
+        if cmd != expected_cmd:
+            return True
+        with contextlib.suppress(json.JSONDecodeError, AttributeError):
+            name = json.loads(text).get("Name")
+            return bool(name and expected_name and name != expected_name)
+        return False
+
+    def _deliver(self, cmd: int, payload: bytes) -> None:
         """Hand a JSON payload to the oldest pending request."""
         text = payload.rstrip(b"\x00\n").decode("utf-8", errors="replace")
+        if self._is_late(cmd, text):
+            _LOGGER.debug("%s: dropped a late reply %s", self.host, cmd)
+            return
         while self._waiters:
             fut = self._waiters.pop(0)
             if fut.done():  # timed out already — skip its stale reply
@@ -374,14 +402,21 @@ class DvripClient:
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             self._waiters.append(fut)
+            self._expected = (cmd + 1, str(body.get("Name") or ""))
             try:
                 self._write(cmd, self._encode(body))
                 await self._writer.drain()  # type: ignore[union-attr]
                 return await asyncio.wait_for(fut, self.timeout)
             except TimeoutError as err:
+                self._late.add(cmd + 1)
                 raise DvripConnectionError(
                     f"timed out waiting for a reply to command {cmd}"
                 ) from err
+            except OSError as err:
+                raise DvripConnectionError(f"connection lost: {err}") from err
+            except asyncio.CancelledError:
+                self._late.add(cmd + 1)
+                raise
             finally:
                 if fut in self._waiters:
                     self._waiters.remove(fut)
@@ -522,6 +557,11 @@ class DvripClient:
         for it, so a caller can open its own session to that camera. Most
         firmwares mask the password on read, so expect it to be empty and fall
         back to the recorder's own credentials.
+
+        Recorders can report that they are recording a slot nothing is plugged
+        into, so that flag only counts for a channel that has shown video
+        before. The bitrate alone will not do either: it drops to 0 for minutes
+        at a time on a working camera with a still picture.
         """
         remote = await safe_call(self.get_config("NetWork.RemoteDevice"), [])
         titles = await safe_call(self.channel_titles(), [])
@@ -543,6 +583,8 @@ class DvripClient:
             bitrate = channel_state.get("Bitrate") or 0
             recording = bool(channel_state.get("Record"))
             enabled = bool(entry.get("Enable"))
+            if bitrate > 0:
+                self.seen_channels.add(index)
 
             # An unconfigured remote slot still carries the firmware's factory
             # default address — that is not a real camera.
@@ -552,7 +594,7 @@ class DvripClient:
 
             if configured:
                 kind = "ip"
-            elif bitrate > 0 or recording:
+            elif bitrate > 0 or (recording and index in self.seen_channels):
                 kind = "analog"
             else:
                 kind = "empty"
@@ -845,9 +887,15 @@ class DvripClient:
                 await self._writer.drain()  # type: ignore[union-attr]
                 return await asyncio.wait_for(fut, self.timeout)
             except TimeoutError as err:
+                self._late.add(CMD_SNAP + 1)
                 raise DvripError(
                     f"timed out capturing a snapshot on channel {channel}"
                 ) from err
+            except OSError as err:
+                raise DvripConnectionError(f"connection lost: {err}") from err
+            except asyncio.CancelledError:
+                self._late.add(CMD_SNAP + 1)
+                raise
             finally:
                 self._collector = None
                 self._collector_fail = None

@@ -337,8 +337,8 @@ class FakeCoordinator:
         self.client = FakeClient()
         self.updates = 0
 
-    async def async_ensure_connected(self) -> FakeClient:
-        return self.client
+    async def async_snapshot(self, channel: int) -> bytes:
+        return await self.client.snapshot(channel)
 
     def async_update_listeners(self) -> None:
         self.updates += 1
@@ -488,7 +488,7 @@ async def test_a_detection_never_comes_before_its_description(watch: Any) -> Non
 async def test_every_online_camera_is_described_at_the_start(watch: Any) -> None:
     coordinator = watch({"person": 0.6})
     coordinator.data.cameras.append({**CAMERA, "channel": 1, "online": False})
-    await coordinator.detection.async_prepare()
+    await coordinator.detection.async_run()
     assert coordinator.client.snapshots == 1
     assert coordinator.detection.description(0).text == "Person."
     assert coordinator.detection.description(1) is None
@@ -499,8 +499,32 @@ async def test_every_online_camera_is_described_at_the_start(watch: Any) -> None
 async def test_a_failed_start_describes_nothing(watch: Any) -> None:
     coordinator = watch()
     coordinator.detection._detector.fail = True
-    await coordinator.detection.async_prepare()
+    await coordinator.detection.async_run()
     assert coordinator.client.snapshots == 0
+
+
+async def test_descriptions_refresh_without_any_motion(
+    watch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Many recorders never report motion, and a camera can fail at first."""
+    coordinator = watch({"person": 0.6}, {"car": 0.6})
+    coordinator.detection._interval = 0.0005  # minutes
+    coordinator.client.fail = True
+    task = asyncio.create_task(coordinator.detection.async_run())
+
+    async def wait_for(text: str) -> None:
+        async with asyncio.timeout(5):
+            while (d := coordinator.detection.description(0)) is None or d.text != text:
+                await asyncio.sleep(0.005)
+
+    while coordinator.client.snapshots < 3:
+        await asyncio.sleep(0.005)
+    # Reported once rather than every time.
+    assert caplog.text.count("could not describe channel 1: timed out") == 1
+    coordinator.client.fail = False
+    await wait_for("Person.")
+    await wait_for("Car.")
+    task.cancel()
 
 
 async def test_the_description_sensor_says_how_old_it_is(watch: Any) -> None:

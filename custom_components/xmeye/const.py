@@ -21,6 +21,9 @@ CONF_CAMERA_SPEAKERS: Final = "camera_speakers"
 CONF_PTZ_PRESET_COUNT: Final = "ptz_preset_count"
 CONF_DETECTION: Final = "detection"
 CONF_DETECTION_THRESHOLD: Final = "detection_threshold"
+CONF_DESCRIPTION_INTERVAL: Final = "description_interval"
+# Not an option: the channels that have ever shown video, kept in the entry data.
+CONF_SEEN_CHANNELS: Final = "seen_channels"
 
 # Which channels get their own speaker entity, so TTS can target one camera.
 CAMERA_SPEAKERS_IP: Final = "ip_cameras"
@@ -41,6 +44,9 @@ DETECT_LABELS: Final = (DETECT_PERSON, DETECT_VEHICLE)
 # Below 0.3 Mirage reports nothing at all; see MODEL_CONFIDENCE in the worker.
 MIN_DETECTION_THRESHOLD: Final = 0.3
 DEFAULT_DETECTION_THRESHOLD: Final = 0.4
+
+# Minutes between descriptions of a camera without motion; 0 switches them off.
+DEFAULT_DESCRIPTION_INTERVAL: Final = 5
 
 # How audio reaches one specific camera.
 #   direct  — open a session to the camera's own IP and use its speaker
