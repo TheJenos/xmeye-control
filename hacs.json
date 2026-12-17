@@ -2,6 +2,6 @@
   "name": "XMEye (Xiongmai / Sofia DVRIP)",
   "content_in_root": false,
   "render_readme": true,
-  "homeassistant": "2024.12.0",
+  "homeassistant": "2025.3.0",
   "zip_release": false
 }
