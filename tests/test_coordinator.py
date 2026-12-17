@@ -29,6 +29,54 @@ class FakeClient:
         return b"snapshot"
 
 
+def test_each_recording_gets_a_connection_of_its_own() -> None:
+    """A recorder refuses the second playback on a connection."""
+    coordinator = object.__new__(XmeyeCoordinator)
+    coordinator.host, coordinator.port = "192.168.1.2", 34567
+    coordinator._username, coordinator._password = "user", "secret"
+    coordinator.client = coordinator.create_client()
+    other = coordinator.create_client()
+    assert other is not coordinator.client
+    assert (other.host, other.port) == ("192.168.1.2", 34567)
+    assert (other.username, other.password) == ("user", "secret")
+
+
+async def test_setup_and_unload_take_care_of_recordings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    done: list[Any] = []
+
+    async def remove_leftovers(_hass: Any) -> None:
+        done.append("cleaned")
+
+    monkeypatch.setattr(xmeye, "async_remove_leftovers", remove_leftovers)
+    hass = SimpleNamespace(http=SimpleNamespace(register_view=done.append))
+    assert await xmeye.async_setup(hass, {})
+    assert done[0] == "cleaned"
+    assert isinstance(done[1], xmeye.XmeyeRecordingView)
+    assert not done[1].requires_auth
+    done.clear()
+
+    def closing(name: str) -> Any:
+        async def close() -> None:
+            done.append(name)
+
+        return close
+
+    async def unload_platforms(*_: Any) -> bool:
+        return True
+
+    hass.config_entries = SimpleNamespace(async_unload_platforms=unload_platforms)
+    entry = SimpleNamespace(
+        runtime_data=SimpleNamespace(
+            playback=SimpleNamespace(async_close=closing("recording")),
+            client=SimpleNamespace(close=closing("connection")),
+        )
+    )
+    assert await xmeye.async_unload_entry(hass, entry)
+    assert done == ["recording", "connection"]
+
+
 @pytest.fixture
 def recorder(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Build a coordinator around a fake client and fake live video."""
@@ -124,11 +172,9 @@ async def test_a_new_camera_is_remembered_and_adds_its_entities(
         config_entries=SimpleNamespace(
             async_update_entry=update_entry, async_forward_entry_setups=forward
         ),
-        http=SimpleNamespace(register_view=lambda _: None),
     )
     monkeypatch.setattr(xmeye, "XmeyeCoordinator", FakeCoordinator)
     monkeypatch.setattr(xmeye, "async_register_services", lambda _: None)
-    monkeypatch.setattr(xmeye, "XmeyeRecordingView", lambda _: None)
 
     await xmeye.async_setup_entry(hass, entry)
     assert entry.data == {"host": "x", "seen_channels": [0, 2]}

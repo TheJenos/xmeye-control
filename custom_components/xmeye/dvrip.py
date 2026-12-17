@@ -11,7 +11,7 @@ and reused standalone.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 import contextlib
 from datetime import datetime
 import hashlib
@@ -50,35 +50,22 @@ CMD_ALARM_INFO = 1504
 CMD_PLAYBACK_CONTROL = 1420
 CMD_PLAYBACK_CLAIM = 1424
 
-# A floor/fallback for downloading a recording: observed devices stream
-# OPPlayBack's "download" at close to the recording's own real-time bitrate
-# rather than as a fast bulk copy, so the actual timeout is scaled to the
-# requested duration (see _download_timeout) — this only covers very short
-# requests and cases where that duration can't be parsed.
-DOWNLOAD_TIMEOUT = 120.0
+# Media frames, which carry no JSON: a playback's, and a download's.
+CMD_PLAYBACK_DATA = 1422
+CMD_PLAYBACK_END = 1423
+CMD_DOWNLOAD_DATA = 1426
 
-_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+# How long a download may go without receiving anything.
+DOWNLOAD_STALL_TIMEOUT = 20.0
+# Recorders drop a session that stays silent, which a long download otherwise is.
+DOWNLOAD_KEEPALIVE_INTERVAL = 15.0
 
+# Frames that are never the answer to a request: the three above, and what a
+# microphone picks up while a speaker is in use.
+_MEDIA_FRAMES = (CMD_PLAYBACK_DATA, CMD_PLAYBACK_END, CMD_DOWNLOAD_DATA, 1433)
 
-def _download_timeout(start: str, end: str) -> float:
-    """How long to allow a download of ``[start, end)`` to take.
-
-    A device observed in the wild delivered ~15.3 MB in 120s while streaming
-    a channel whose own bitrate implies almost exactly that rate — i.e. it
-    was still only ~20% through a 10-minute request when the old fixed
-    120s timeout cut it off. 1.5x the requested duration (plus a flat
-    allowance for the Claim round-trip) gives headroom above real-time
-    pace without abandoning a download that's genuinely still progressing.
-    """
-    try:
-        duration = (
-            datetime.strptime(end, _TIME_FORMAT)  # noqa: DTZ007
-            - datetime.strptime(start, _TIME_FORMAT)  # noqa: DTZ007
-        ).total_seconds()
-    except ValueError:
-        return DOWNLOAD_TIMEOUT
-    return max(DOWNLOAD_TIMEOUT, duration * 1.5 + 30)
-
+# The most files a recorder lists in one answer; more take another question.
+FILES_PER_ANSWER = 64
 
 # Ret codes surfaced by the device.
 RET_CODES: dict[int, str] = {
@@ -174,6 +161,16 @@ def _ret_message(ret: int | None) -> str:
     return RET_CODES.get(ret, f"Ret {ret}")
 
 
+def _parse(payload: bytes) -> dict[str, Any]:
+    """Decode a JSON reply; anything else ends up under ``_raw``."""
+    text = payload.rstrip(b"\x00\n").decode("utf-8", errors="replace")
+    try:
+        reply = json.loads(text)
+    except json.JSONDecodeError:
+        return {"_raw": text}
+    return reply if isinstance(reply, dict) else {"_raw": text}
+
+
 class DvripClient:
     """A single authenticated DVRIP session over one TCP connection.
 
@@ -212,7 +209,7 @@ class DvripClient:
         # that timed out on this connection and may still be answered.
         self._expected: tuple[int, str] = (0, "")
         self._late: set[int] = set()
-        self._collector: Callable[[bytes], None] | None = None
+        self._collector: Callable[[int, bytes], None] | None = None
         self._collector_fail: Callable[[BaseException], None] | None = None
         self._alarm_callback: Callable[[dict[str, Any]], None] | None = None
         self._lock = asyncio.Lock()
@@ -270,10 +267,9 @@ class DvripClient:
     def _fail_waiters(self, err: Exception) -> None:
         """Reject every in-flight request; used when the socket dies.
 
-        A snapshot or recording download waits on its own future via
-        ``_collector``, not ``_waiters`` — without this it would sit there
-        until its own timeout instead of failing the moment the connection
-        actually died.
+        A snapshot or recording download is fed through ``_collector``, not
+        ``_waiters`` — without this it would sit there until its own timeout
+        instead of failing the moment the connection actually died.
         """
         waiters, self._waiters = self._waiters, []
         for fut in waiters:
@@ -304,16 +300,26 @@ class DvripClient:
                     # waiting, or it will corrupt that reply.
                     self._handle_alarm(payload)
                 elif self._collector is not None:
-                    self._collector(payload)
+                    self._collector(cmd, payload)
+                    if head[13] == 1 and cmd in (CMD_PLAYBACK_DATA, CMD_DOWNLOAD_DATA):
+                        # Marked as the last frame, which may still hold data.
+                        self._collector(CMD_PLAYBACK_END, b"")
                 else:
                     self._deliver(cmd, payload)
         except asyncio.CancelledError:
             raise
-        except (asyncio.IncompleteReadError, OSError) as err:
+        except asyncio.IncompleteReadError:
+            self._fail_waiters(
+                DvripConnectionError("the recorder closed the connection")
+            )
+        except OSError as err:
             self._fail_waiters(DvripConnectionError(f"connection lost: {err}"))
         except Exception as err:
             _LOGGER.exception("%s: reader loop failed", self.host)
             self._fail_waiters(DvripConnectionError(str(err)))
+        # Nobody reads replies any more, so this must not look connected.
+        if self._writer is not None:
+            self._writer.close()
 
     def _is_late(self, cmd: int, text: str) -> bool:
         """Whether a frame answers a request that was already given up on.
@@ -335,6 +341,8 @@ class DvripClient:
 
     def _deliver(self, cmd: int, payload: bytes) -> None:
         """Hand a JSON payload to the oldest pending request."""
+        if cmd in _MEDIA_FRAMES:
+            return
         text = payload.rstrip(b"\x00\n").decode("utf-8", errors="replace")
         if self._is_late(cmd, text):
             _LOGGER.debug("%s: dropped a late reply %s", self.host, cmd)
@@ -343,10 +351,7 @@ class DvripClient:
             fut = self._waiters.pop(0)
             if fut.done():  # timed out already — skip its stale reply
                 continue
-            try:
-                fut.set_result(json.loads(text))
-            except json.JSONDecodeError:
-                fut.set_result({"_raw": text})
+            fut.set_result(_parse(payload))
             return
         # Unsolicited frame (media push) with nobody waiting — drop it.
 
@@ -708,6 +713,22 @@ class DvripClient:
         file_type: str = "h264",
     ) -> list[dict[str, Any]]:
         """Search recorded files; times are ``YYYY-MM-DD hh:mm:ss`` strings."""
+        found: dict[tuple[Any, Any], dict[str, Any]] = {}
+        while True:
+            files, complete = await self._search_files(channel, start, end, file_type)
+            known = len(found)
+            for file in files:
+                found.setdefault((file.get("FileName"), file.get("BeginTime")), file)
+            # Continue from where the answer stopped. Without anything new the
+            # recorder would only repeat itself.
+            if complete or len(found) == known or not files[-1].get("BeginTime"):
+                return list(found.values())
+            start = files[-1]["BeginTime"]
+
+    async def _search_files(
+        self, channel: int, start: str | None, end: str | None, file_type: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Ask for recorded files once; also tells whether that was all."""
         reply = await self.send_json(
             CMD_FILE_QUERY,
             {
@@ -725,79 +746,68 @@ class DvripClient:
             },
         )
         files = reply.get("OPFileQuery")
-        return files if isinstance(files, list) else []
+        if not isinstance(files, list):
+            # What a recorder answers when it has no files differs, so only
+            # being refused counts as an error.
+            if reply.get("Ret") in (*_AUTH_RETS, 103, 107):
+                self._check(reply, "searching recordings")
+            return [], True
+        return files, reply.get("Ret") != 111 and len(files) < FILES_PER_ANSWER
 
-    async def download_recording(self, filename: str, start: str, end: str) -> bytes:
-        """Download one recorded file's raw stream (OPPlayBack).
+    async def stream_recording(
+        self, filename: str, start: str, end: str
+    ) -> AsyncGenerator[bytes]:
+        """Yield one recorded file's raw data as the recorder sends it.
 
-        ``filename``/``start``/``end`` must be the ``FileName``/``BeginTime``/
-        ``EndTime`` of an entry returned by :meth:`search_recordings`. The
-        device answers with its own recorded stream format (commonly raw
-        H.264), not a container a browser can play directly — the caller is
-        expected to remux it (see the ``media_source`` platform).
+        ``filename`` must be the ``FileName`` of an entry returned by
+        :meth:`search_recordings`, ``start`` and ``end`` a time span within it.
+        See the ``recording`` module for what the data looks like.
+
+        Use a client of its own for this and close it afterwards. Recorders
+        accept a single claim per connection, and refuse every further one with
+        Ret 103 however the first playback ended, so the connection is closed
+        here once the data has been sent or is no longer wanted.
         """
-        parameter = {
-            "PlayMode": "ByName",
-            "FileName": filename,
-            "StreamType": 0,
-            "Value": 0,
-            "TransMode": "TCP",
+        request = {
+            "Parameter": {
+                "PlayMode": "ByName",
+                "FileName": filename,
+                "StreamType": 0,
+                "Value": 0,
+                "TransMode": "TCP",
+            },
+            "StartTime": start,
+            "EndTime": end,
         }
+        self._check(
+            await self.send_json(
+                CMD_PLAYBACK_CLAIM,
+                {
+                    "Name": "OPPlayBack",
+                    "SessionID": self._sid(),
+                    "OPPlayBack": {"Action": "Claim", **request},
+                },
+            ),
+            "opening the recording",
+        )
+
+        received: asyncio.Queue[bytes | BaseException] = asyncio.Queue()
+
+        def collect(cmd: int, payload: bytes) -> None:
+            if cmd == CMD_PLAYBACK_CONTROL + 1:
+                # Only some firmwares confirm the start before sending data.
+                try:
+                    self._check(_parse(payload), "starting the recording")
+                except DvripError as err:
+                    received.put_nowait(err)
+            elif cmd == CMD_PLAYBACK_END:
+                received.put_nowait(b"")
+            elif cmd in (CMD_PLAYBACK_DATA, CMD_DOWNLOAD_DATA):
+                received.put_nowait(payload)
 
         async with self._lock:
-            # Claim and DownloadStart must reach the device back-to-back:
-            # anything else landing between them — a poll cycle's own
-            # commands, most likely — has been observed to make the device
-            # silently drop DownloadStart, so both go out under one lock
-            # acquisition rather than one each like an ordinary command.
-            loop = asyncio.get_running_loop()
-            claim_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-            self._waiters.append(claim_fut)
-            try:
-                self._write(
-                    CMD_PLAYBACK_CLAIM,
-                    self._encode(
-                        {
-                            "Name": "OPPlayBack",
-                            "SessionID": self._sid(),
-                            "OPPlayBack": {
-                                "Action": "Claim",
-                                "Parameter": parameter,
-                                "StartTime": start,
-                                "EndTime": end,
-                            },
-                        }
-                    ),
-                )
-                await self._writer.drain()  # type: ignore[union-attr]
-                claim_reply = await asyncio.wait_for(claim_fut, self.timeout)
-            except TimeoutError as err:
-                raise DvripConnectionError(
-                    f"timed out claiming recording {filename!r} for download"
-                ) from err
-            finally:
-                if claim_fut in self._waiters:
-                    self._waiters.remove(claim_fut)
-            self._check(claim_reply, "recording download claim")
-
-            fut: asyncio.Future[bytes] = loop.create_future()
-            buffer = bytearray()
-
-            def collect(payload: bytes) -> None:
-                # The device signals end-of-file with a zero-length frame.
-                if fut.done():
-                    return
-                if not payload:
-                    fut.set_result(bytes(buffer))
-                    return
-                buffer.extend(payload)
-
-            def fail(err: BaseException) -> None:
-                if not fut.done():
-                    fut.set_exception(err)
-
             self._collector = collect
-            self._collector_fail = fail
+            self._collector_fail = received.put_nowait
             try:
                 self._write(
                     CMD_PLAYBACK_CONTROL,
@@ -805,41 +815,40 @@ class DvripClient:
                         {
                             "Name": "OPPlayBack",
                             "SessionID": self._sid(),
-                            "OPPlayBack": {
-                                "Action": "DownloadStart",
-                                "Parameter": parameter,
-                                "StartTime": start,
-                                "EndTime": end,
-                            },
+                            "OPPlayBack": {"Action": "DownloadStart", **request},
                         }
                     ),
                 )
-                await self._writer.drain()  # type: ignore[union-attr]
-                data = await asyncio.wait_for(fut, _download_timeout(start, end))
-            except TimeoutError as err:
-                raise DvripError(
-                    f"timed out downloading recording {filename!r} after "
-                    f"receiving {len(buffer)} bytes"
-                ) from err
+                loop = asyncio.get_running_loop()
+                last_sign = loop.time()
+                while True:
+                    if loop.time() - last_sign > DOWNLOAD_KEEPALIVE_INTERVAL:
+                        last_sign = loop.time()
+                        self._write(
+                            CMD_KEEPALIVE,
+                            self._encode(
+                                {"Name": "KeepAlive", "SessionID": self._sid()}
+                            ),
+                        )
+                    try:
+                        data = await asyncio.wait_for(
+                            received.get(), DOWNLOAD_STALL_TIMEOUT
+                        )
+                    except TimeoutError as err:
+                        raise DvripConnectionError(
+                            "the recorder stopped sending the recording"
+                        ) from err
+                    if isinstance(data, BaseException):
+                        raise data
+                    if not data:  # an empty frame marks the end
+                        return
+                    yield data
             finally:
                 self._collector = None
                 self._collector_fail = None
-
-        with contextlib.suppress(DvripError):
-            await self.send_json(
-                CMD_PLAYBACK_CONTROL,
-                {
-                    "Name": "OPPlayBack",
-                    "SessionID": self._sid(),
-                    "OPPlayBack": {
-                        "Action": "DownloadStop",
-                        "Parameter": parameter,
-                        "StartTime": start,
-                        "EndTime": end,
-                    },
-                },
-            )
-        return data
+                # The recorder may still be sending; nothing else may read that.
+                if self._writer is not None:
+                    self._writer.close()
 
     # ------------------------------------------------------------------
     # Snapshot
@@ -856,7 +865,7 @@ class DvripClient:
             fut: asyncio.Future[bytes] = loop.create_future()
             buffer = bytearray()
 
-            def collect(payload: bytes) -> None:
+            def collect(_cmd: int, payload: bytes) -> None:
                 if fut.done():
                     return
                 buffer.extend(payload)

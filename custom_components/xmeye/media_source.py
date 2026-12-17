@@ -18,25 +18,34 @@ from homeassistant.components.media_source import (
     PlayMedia,
     Unresolvable,
 )
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
 from .dvrip import DvripError
+from .playback import PlaybackError, async_start_playback
 from .views import async_generate_recording_url
 
 # The device is only asked about one day at a time; this just bounds how many
 # day entries are offered to browse, going backward from today.
 DAYS_BACK = 14
 
-# Recorded files commonly span a full hour. A device seen in the wild
-# streamed OPPlayBack's "download" at close to the recording's own real-time
-# bitrate rather than as a fast bulk copy — so a 10-minute chunk could take
-# on the order of 10 minutes to arrive, not seconds. Every file is offered in
-# pieces no longer than this so picking one is at least a bounded wait rather
-# than downloading (and holding in memory) up to an hour of raw video; see
-# dvrip.py's _download_timeout for how long a chunk this size is given.
+# Recorded files commonly span a full hour, and recorders send them at anything
+# from real time to several times faster. Skipping ahead has to wait until the
+# download gets there, so files are offered in pieces no longer than this.
 RECORDING_CHUNK = timedelta(minutes=5)
+# A rest shorter than this is added to the piece before it. Files often run a
+# second over the hour, and that second may not even have a picture of its own.
+SHORTEST_CHUNK = timedelta(seconds=30)
+# Pieces are requested from a little earlier than their title says. Video can only
+# start at a key frame, so the seconds before the first one would be missing from
+# this piece as well as from the one before.
+CHUNK_LEAD = timedelta(seconds=5)
+
+# The media type has to be exactly this for Home Assistant to use its HLS player.
+HLS_MEDIA_TYPE = "application/x-mpegURL"
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -62,9 +71,21 @@ class XmeyeMediaSource(MediaSource):
         if len(parts) != 5 or parts[0] != "FILE":
             raise Unresolvable(f"Unknown media item '{item.identifier}'")
         _, entry_id, filename, start, end = parts
+        coordinator = self._coordinator(entry_id)
+        try:
+            playback = await async_start_playback(
+                self.hass,
+                coordinator,
+                filename,
+                datetime.strptime(start, TIME_FORMAT),  # noqa: DTZ007
+                datetime.strptime(end, TIME_FORMAT),  # noqa: DTZ007
+            )
+        except ValueError as err:
+            raise Unresolvable(f"Unknown media item '{item.identifier}'") from err
+        except PlaybackError as err:
+            raise Unresolvable(f"Could not play the recording: {err}") from err
         return PlayMedia(
-            async_generate_recording_url(entry_id, filename, start, end),
-            "video/mp4",
+            async_generate_recording_url(entry_id, playback.token), HLS_MEDIA_TYPE
         )
 
     async def async_browse_media(self, item: MediaSourceItem) -> BrowseMediaSource:
@@ -117,7 +138,7 @@ class XmeyeMediaSource(MediaSource):
                 identifier=f"CHANNEL|{entry_id}|{cam['channel']}",
                 media_class=MediaClass.CHANNEL,
                 media_content_type=MediaType.PLAYLIST,
-                title=cam.get("title") or f"Channel {cam['channel'] + 1}",
+                title=_channel_name(cam, cam["channel"]),
                 can_play=False,
                 can_expand=True,
             )
@@ -136,7 +157,8 @@ class XmeyeMediaSource(MediaSource):
         )
 
     def _async_days(self, entry_id: str, channel: int) -> BrowseMediaSource:
-        today = datetime.now()  # noqa: DTZ005 - device time is unknown, host-local is the best guess
+        coordinator = self._coordinator(entry_id)
+        today = dt_util.now()
         children = [
             BrowseMediaSource(
                 domain=DOMAIN,
@@ -157,7 +179,7 @@ class XmeyeMediaSource(MediaSource):
             identifier=f"CHANNEL|{entry_id}|{channel}",
             media_class=MediaClass.CHANNEL,
             media_content_type=MediaType.PLAYLIST,
-            title=f"Channel {channel + 1}",
+            title=_channel_name(coordinator.data.camera(channel), channel),
             can_play=False,
             can_expand=True,
             children=children,
@@ -180,7 +202,7 @@ class XmeyeMediaSource(MediaSource):
                 domain=DOMAIN,
                 identifier=(
                     f"FILE|{entry_id}|{file['FileName']}|"
-                    f"{chunk_start.strftime(TIME_FORMAT)}|"
+                    f"{request_start.strftime(TIME_FORMAT)}|"
                     f"{chunk_end.strftime(TIME_FORMAT)}"
                 ),
                 media_class=MediaClass.VIDEO,
@@ -192,8 +214,14 @@ class XmeyeMediaSource(MediaSource):
                 can_play=True,
                 can_expand=False,
             )
-            for file in files
-            for chunk_start, chunk_end in _chunks_for(file)
+            for file, chunk_start, chunk_end, request_start in sorted(
+                (
+                    (file, *chunk)
+                    for file in files
+                    for chunk in _chunks_for(file, datetime.fromisoformat(day))
+                ),
+                key=lambda entry: entry[1:],
+            )
         ]
         return BrowseMediaSource(
             domain=DOMAIN,
@@ -212,11 +240,23 @@ class XmeyeMediaSource(MediaSource):
         )
         if entry is None:
             raise Unresolvable(f"Unknown XMEye device: {entry_id}")
+        if entry.state is not ConfigEntryState.LOADED:
+            raise Unresolvable(f"{entry.title} is not available right now")
         return entry.runtime_data
 
 
-def _chunks_for(file: dict[str, Any]) -> list[tuple[datetime, datetime]]:
+def _channel_name(cam: dict[str, Any], channel: int) -> str:
+    """Return a channel's name on the recorder, or its number."""
+    return cam.get("title") or f"Channel {channel + 1}"
+
+
+def _chunks_for(
+    file: dict[str, Any], day: datetime
+) -> list[tuple[datetime, datetime, datetime]]:
     """Split one search_recordings() entry into playable, bounded pieces.
+
+    Each is a start, an end, and the time to request it from. A file can run past
+    midnight; only the part within ``day`` is returned.
 
     Returns an empty list for an entry missing the fields needed to play it
     back at all, or whose times don't parse as ``TIME_FORMAT``.
@@ -231,13 +271,18 @@ def _chunks_for(file: dict[str, Any]) -> list[tuple[datetime, datetime]]:
         end = datetime.strptime(end_raw, TIME_FORMAT)  # noqa: DTZ007
     except ValueError:
         return []
+    file_begin = begin
+    begin = max(begin, day)
+    end = min(end, day + timedelta(days=1))
     if end <= begin:
         return []
 
-    chunks: list[tuple[datetime, datetime]] = []
+    chunks: list[tuple[datetime, datetime, datetime]] = []
     cursor = begin
     while cursor < end:
-        chunk_end = min(cursor + RECORDING_CHUNK, end)
-        chunks.append((cursor, chunk_end))
+        chunk_end = cursor + RECORDING_CHUNK
+        if end - chunk_end < SHORTEST_CHUNK:
+            chunk_end = end
+        chunks.append((cursor, chunk_end, max(cursor - CHUNK_LEAD, file_begin)))
         cursor = chunk_end
     return chunks

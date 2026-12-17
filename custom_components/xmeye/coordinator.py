@@ -47,6 +47,7 @@ from .dvrip import (
 
 if TYPE_CHECKING:
     from .detection import MotionDetection
+    from .playback import RecordingPlayback
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +86,8 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
 
     # Set when person and vehicle detection is switched on in the options.
     detection: MotionDetection | None = None
+    # The recording being watched, if any.
+    playback: RecordingPlayback | None = None
 
     def __init__(self, hass: HomeAssistant, entry: XmeyeConfigEntry) -> None:
         """Initialise the coordinator from a config entry."""
@@ -92,13 +95,9 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
         self.port: int = entry.data.get(CONF_PORT, DEFAULT_PORT)
         scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
 
-        self.client = DvripClient(
-            host=self.host,
-            port=self.port,
-            username=entry.data.get(CONF_USERNAME, "admin"),
-            password=entry.data.get(CONF_PASSWORD, ""),
-            timeout=DEFAULT_TIMEOUT,
-        )
+        self._username: str = entry.data.get(CONF_USERNAME, "admin")
+        self._password: str = entry.data.get(CONF_PASSWORD, "")
+        self.client = self.create_client()
         self.client.seen_channels.update(entry.data.get(CONF_SEEN_CHANNELS, []))
         self.client.set_alarm_callback(self._handle_alarm_event)
         # Channels the recorder takes no snapshots of; see async_snapshot().
@@ -127,6 +126,19 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
         if isinstance(device_type, str) and device_type:
             return device_type
         return f"XMEye {self.host}"
+
+    def create_client(self) -> DvripClient:
+        """Return a new client for the recorder, not connected yet.
+
+        For what needs a connection of its own; see DvripClient.stream_recording().
+        """
+        return DvripClient(
+            host=self.host,
+            port=self.port,
+            username=self._username,
+            password=self._password,
+            timeout=DEFAULT_TIMEOUT,
+        )
 
     async def async_ensure_connected(self) -> DvripClient:
         """Return a logged-in client, reconnecting if the session has dropped."""

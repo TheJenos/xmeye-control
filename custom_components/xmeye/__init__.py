@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CONF_DESCRIPTION_INTERVAL,
@@ -12,10 +14,12 @@ from .const import (
     CONF_SEEN_CHANNELS,
     DEFAULT_DESCRIPTION_INTERVAL,
     DEFAULT_DETECTION_THRESHOLD,
+    DOMAIN,
 )
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
 from .detection import MotionDetection
 from .mirage import async_get_detector
+from .playback import async_remove_leftovers
 from .services import async_register_services
 from .views import XmeyeRecordingView
 
@@ -27,6 +31,16 @@ PLATFORMS: list[Platform] = [
     Platform.SELECT,
     Platform.SENSOR,
 ]
+
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up what all recorders share."""
+    await async_remove_leftovers(hass)
+    hass.http.register_view(XmeyeRecordingView(hass))
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> bool:
@@ -59,7 +73,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> boo
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     async_register_services(hass)
-    hass.http.register_view(XmeyeRecordingView(hass))
     return True
 
 
@@ -84,6 +97,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> bo
     """Unload a config entry and close its connection."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
+        if entry.runtime_data.playback is not None:
+            await entry.runtime_data.playback.async_close()
         await entry.runtime_data.client.close()
     return unloaded
 

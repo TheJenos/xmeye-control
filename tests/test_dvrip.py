@@ -9,29 +9,32 @@ import struct
 from typing import Any
 
 import pytest
+import xmeye_dvrip
 from xmeye_dvrip import (
     CMD_ALARM_INFO,
     CMD_ALARM_SET,
+    CMD_FILE_QUERY,
+    CMD_KEEPALIVE,
     CMD_LOGIN,
     CMD_PLAYBACK_CLAIM,
     CMD_PLAYBACK_CONTROL,
     CMD_SNAP,
     CMD_TALK_DATA,
-    DOWNLOAD_TIMEOUT,
     HEADER_LEN,
     DvripAuthError,
     DvripClient,
+    DvripConnectionError,
     DvripError,
-    _download_timeout,
     sofia_hash,
 )
 
 
-def frame(cmd: int, payload: bytes, session: int = 0) -> bytes:
+def frame(cmd: int, payload: bytes, session: int = 0, end: int = 0) -> bytes:
     """Build a DVRIP frame the way a device would."""
     head = bytearray(HEADER_LEN)
     head[0] = 0xFF
     struct.pack_into("<I", head, 4, session)
+    head[13] = end
     struct.pack_into("<H", head, 14, cmd)
     struct.pack_into("<I", head, 16, len(payload))
     return bytes(head) + payload
@@ -56,6 +59,12 @@ class FakeDevice:
         # Raw chunks a "DownloadStart" answers with, before the terminating
         # zero-length frame that signals end-of-file.
         self.download_chunks: list[bytes] = [b"chunk-one", b"chunk-two"]
+        self.download_end = frame(1426, b"", end=1)
+        # Only some firmwares answer DownloadStart with JSON first.
+        self.download_reply: dict[str, Any] | None = None
+        # What a search finds, in answers of at most 64; None to find nothing.
+        self.files: list[dict[str, str]] | None = None
+        self.files_ret = 100
         # Simulates a device that drops the connection mid-transfer instead
         # of ever sending the zero-length end-of-file frame.
         self.drop_connection_instead_of_eof = False
@@ -96,6 +105,7 @@ class FakeDevice:
     ) -> None:
         """Serve one client until it disconnects."""
         self.writer = writer
+        claimed = False
         try:
             while True:
                 head = await reader.readexactly(HEADER_LEN)
@@ -104,13 +114,24 @@ class FakeDevice:
                 payload = await reader.readexactly(length) if length else b""
                 self.received.append((cmd, payload))
                 if cmd == CMD_PLAYBACK_CONTROL and self._is_download_start(payload):
+                    if self.download_reply is not None:
+                        writer.write(json_frame(cmd + 1, self.download_reply))
                     for chunk in self.download_chunks:
-                        writer.write(frame(cmd + 1, chunk))
+                        writer.write(frame(1426, chunk))
                         await writer.drain()
                     if self.drop_connection_instead_of_eof:
                         writer.close()
                         return
-                    writer.write(frame(cmd + 1, b""))  # end-of-file marker
+                    writer.write(self.download_end)
+                    await writer.drain()
+                    continue
+                if cmd == CMD_PLAYBACK_CLAIM:
+                    # Accepted once per connection, whatever happens afterwards.
+                    ret = 103 if claimed else 100
+                    claimed = True
+                    writer.write(
+                        json_frame(cmd + 1, {"Name": "OPPlayBack", "Ret": ret})
+                    )
                     await writer.drain()
                     continue
                 if cmd == CMD_SNAP and self.drop_connection_on_snapshot:
@@ -156,6 +177,12 @@ class FakeDevice:
             return b""  # audio frames are never acknowledged
         body = json.loads(payload.rstrip(b"\x00\n"))
         name = body.get("Name", "")
+        if cmd == CMD_FILE_QUERY:
+            if self.files is None:
+                return json_frame(cmd + 1, {"Name": name, "Ret": self.files_ret})
+            begin = body[name]["BeginTime"]
+            files = [file for file in self.files if file["BeginTime"] >= begin][:64]
+            return json_frame(cmd + 1, {"Name": name, "Ret": 100, name: files})
         if name == "OPTalk":
             if body["OPTalk"]["Action"] == "Claim":
                 return json_frame(
@@ -230,23 +257,6 @@ def test_sofia_hash_reference_vector() -> None:
     """The empty password must hash to the documented value."""
     assert sofia_hash("") == "tlJwpbo6"
     assert len(sofia_hash("anything")) == 8
-
-
-def test_download_timeout_scales_with_the_requested_duration() -> None:
-    """A long request gets proportionally more time, not the flat floor."""
-    timeout = _download_timeout("2024-01-01 10:00:00", "2024-01-01 10:10:00")
-    assert timeout == 10 * 60 * 1.5 + 30
-
-
-def test_download_timeout_never_drops_below_the_floor() -> None:
-    """A short request still gets at least DOWNLOAD_TIMEOUT."""
-    timeout = _download_timeout("2024-01-01 10:00:00", "2024-01-01 10:00:05")
-    assert timeout == DOWNLOAD_TIMEOUT
-
-
-def test_download_timeout_falls_back_to_the_floor_on_unparsable_times() -> None:
-    """Placeholder or malformed timestamps must not crash the download."""
-    assert _download_timeout("start", "end") == DOWNLOAD_TIMEOUT
 
 
 async def test_login_sets_session_and_channels(device: FakeDevice) -> None:
@@ -568,91 +578,172 @@ async def test_alarm_callback_error_does_not_kill_read_loop(device: FakeDevice) 
     assert titles == ["Front", "Back"]
 
 
-async def test_download_recording_reassembles_chunks_until_the_eof_marker(
-    device: FakeDevice,
-) -> None:
-    """A download accumulates every chunk up to the zero-length terminator."""
-    client = await connect(device)
-    try:
-        data = await client.download_recording(
-            "/idea0/2024-01-01/001/main.h264",
-            "2024-01-01 10:00:00",
-            "2024-01-01 10:10:00",
-        )
-    finally:
-        await client.close()
+async def download(client: DvripClient) -> bytes:
+    """Receive a whole recording."""
+    return b"".join(
+        [data async for data in client.stream_recording("f.h264", "start", "end")]
+    )
 
-    assert data == b"chunk-onechunk-two"
-    actions = [
+
+def playback_actions(device: FakeDevice) -> list[str]:
+    """List what the device was asked to do with recordings."""
+    return [
         json.loads(p.rstrip(b"\x00\n"))["OPPlayBack"]["Action"]
         for cmd, p in device.received
         if cmd in (CMD_PLAYBACK_CLAIM, CMD_PLAYBACK_CONTROL)
     ]
-    assert actions == ["Claim", "DownloadStart", "DownloadStop"]
 
 
-async def test_download_recording_keeps_claim_and_start_atomic(
-    device: FakeDevice,
-) -> None:
-    """A concurrent command cannot land between Claim and DownloadStart.
-
-    Regression test: these used to be two separate lock acquisitions, so a
-    coordinator poll cycle's own commands could slip in between them — which
-    made some firmware silently drop DownloadStart, hanging playback.
-    """
+async def test_recording_arrives_up_to_the_empty_frame(device: FakeDevice) -> None:
+    # Media may well start with the byte that JSON starts with.
+    device.download_chunks = [b"{chunk-one", b"chunk-two"]
     client = await connect(device)
-    try:
-        download_task = asyncio.create_task(
-            client.download_recording("f.h264", "start", "end")
-        )
-        await asyncio.sleep(0.01)  # let it acquire the lock and send Claim
-        titles_task = asyncio.create_task(client.channel_titles())
-        data = await download_task
-        titles = await titles_task
-    finally:
+    assert await download(client) == b"{chunk-onechunk-two"
+    # The recorder never answers a DownloadStop, so it is not sent.
+    assert playback_actions(device) == ["Claim", "DownloadStart"]
+    # A connection is good for one recording, so it must not be used again.
+    assert not client.connected
+    await client.close()
+
+
+async def test_recording_ends_at_the_end_flag_or_message(device: FakeDevice) -> None:
+    for ending in (
+        frame(1426, b"last", end=1),
+        frame(1426, b"last") + frame(1423, b""),
+    ):
+        device.download_end = ending
+        client = await connect(device)
+        assert await download(client) == b"chunk-onechunk-twolast"
         await client.close()
 
-    assert data == b"chunk-onechunk-two"
-    assert titles == ["Front", "Back"]
 
-    cmds = [cmd for cmd, _ in device.received]
-    claim_index = cmds.index(CMD_PLAYBACK_CLAIM)
-    start_index = cmds.index(CMD_PLAYBACK_CONTROL)
-    assert start_index == claim_index + 1
-
-
-async def test_download_recording_leaves_client_usable_afterwards(
+async def test_second_claim_on_a_connection_is_refused_but_a_new_one_works(
     device: FakeDevice,
 ) -> None:
-    """The connection still answers ordinary commands after a download."""
+    """The fake behaves like a real recorder, where this broke all later playback."""
     client = await connect(device)
-    try:
-        await client.download_recording("f.h264", "start", "end")
-        titles = await client.channel_titles()
-    finally:
+    claim = {"Name": "OPPlayBack", "OPPlayBack": {"Action": "Claim"}}
+    assert (await client.send_json(CMD_PLAYBACK_CLAIM, claim))["Ret"] == 100
+    with pytest.raises(DvripError, match="not permitted"):
+        await download(client)
+    await client.close()
+
+    for _ in range(2):
+        client = await connect(device)
+        assert await download(client) == b"chunk-onechunk-two"
         await client.close()
-    assert titles == ["Front", "Back"]
 
 
-async def test_download_recording_fails_fast_when_connection_drops(
+async def test_recording_start_can_be_confirmed_or_refused(device: FakeDevice) -> None:
+    device.download_reply = {"Name": "OPPlayBack", "Ret": 100}
+    client = await connect(device)
+    assert await download(client) == b"chunk-onechunk-two"
+    await client.close()
+
+    device.download_reply = {"Name": "OPPlayBack", "Ret": 107}
+    client = await connect(device)
+    with pytest.raises(DvripError, match="permissions"):
+        await download(client)
+    await client.close()
+
+
+async def test_leaving_a_recording_early_closes_the_connection(
     device: FakeDevice,
 ) -> None:
-    """A dropped connection must fail the download, not hang until DOWNLOAD_TIMEOUT.
+    client = await connect(device)
+    recording = client.stream_recording("f.h264", "start", "end")
+    assert await anext(recording) == b"chunk-one"
+    await recording.aclose()
+    assert not client.connected
+    await client.close()
 
-    Regression test: the collector future used by downloads (and snapshots)
-    used to be untouched when the reader loop died, so a device closing the
-    connection instead of sending the end-of-file frame looked identical to
-    a device that was just slow — both hung for the full timeout.
-    """
+
+async def test_recording_fails_when_the_connection_drops(device: FakeDevice) -> None:
     device.drop_connection_instead_of_eof = True
     client = await connect(device)
-    try:
-        with pytest.raises(DvripError):
-            await asyncio.wait_for(
-                client.download_recording("f.h264", "start", "end"), timeout=2
-            )
-    finally:
-        await client.close()
+    with pytest.raises(DvripConnectionError, match="closed the connection"):
+        await asyncio.wait_for(download(client), timeout=2)
+    await client.close()
+
+
+async def test_recording_fails_when_nothing_arrives(
+    device: FakeDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(xmeye_dvrip, "DOWNLOAD_STALL_TIMEOUT", 0.05)
+    device.download_end = b""
+    client = await connect(device)
+    with pytest.raises(DvripConnectionError, match="stopped sending"):
+        await download(client)
+    await client.close()
+
+
+async def test_long_download_keeps_the_session_alive(
+    device: FakeDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(xmeye_dvrip, "DOWNLOAD_KEEPALIVE_INTERVAL", -1)
+    client = await connect(device)
+    assert await download(client) == b"chunk-onechunk-two"
+    await client.close()
+    assert CMD_KEEPALIVE in [cmd for cmd, _ in device.received]
+
+
+async def test_lost_connection_is_noticed(device: FakeDevice) -> None:
+    """Otherwise the next request waits for an answer that cannot come."""
+    client = await connect(device)
+    assert client.connected
+    assert device.writer is not None
+    device.writer.close()
+    for _ in range(100):
+        if not client.connected:
+            break
+        await asyncio.sleep(0.01)
+    assert not client.connected
+    await client.close()
+
+
+async def test_media_frames_do_not_answer_requests(device: FakeDevice) -> None:
+    client = await connect(device)
+    assert device.writer is not None
+    device.owed = frame(1426, b"video") + frame(1433, b"sound")
+    assert await client.channel_titles() == ["Front", "Back"]
+    await client.close()
+
+
+def recorded_file(index: int) -> dict[str, str]:
+    """Describe one of a day's many short recordings."""
+    minute = f"2024-01-01 {index // 60:02}:{index % 60:02}"
+    return {
+        "FileName": f"{index}.h264",
+        "BeginTime": f"{minute}:00",
+        "EndTime": f"{minute}:59",
+    }
+
+
+async def test_search_continues_after_a_full_answer(device: FakeDevice) -> None:
+    device.files = [recorded_file(index) for index in range(150)]
+    client = await connect(device)
+    found = await client.search_recordings(0, "2024-01-01 00:00:00", "x")
+    await client.close()
+    assert found == device.files
+
+
+async def test_search_ends_when_the_answer_repeats(device: FakeDevice) -> None:
+    device.files = [recorded_file(0)] * 64
+    client = await connect(device)
+    assert await client.search_recordings(0, "2024-01-01 00:00:00", "x") == [
+        recorded_file(0)
+    ]
+    await client.close()
+
+
+async def test_search_tells_nothing_found_from_refused(device: FakeDevice) -> None:
+    client = await connect(device)
+    device.files_ret = 119
+    assert await client.search_recordings(0, "a", "b") == []
+    device.files_ret = 107
+    with pytest.raises(DvripError, match="permissions"):
+        await client.search_recordings(0, "a", "b")
+    await client.close()
 
 
 async def test_snapshot_fails_fast_when_connection_drops(device: FakeDevice) -> None:

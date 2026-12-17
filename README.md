@@ -25,8 +25,8 @@ The headline feature: **your DVR becomes a Home Assistant speaker.** Point
 | `sensor` | Per-channel bitrate and, optionally, a *description* of the picture; device uptime; storage total / free / used |
 | `button` | Reboot |
 
-Plus services for PTZ, renaming channels, setting the device clock and searching
-recordings.
+Plus the recordings on the device's disk in the media browser, and services for
+PTZ, renaming channels, setting the device clock and searching recordings.
 
 ## Installation
 
@@ -259,6 +259,19 @@ data:
 response_variable: found
 ```
 
+## Watching recordings
+
+Open **Media → XMEye**, then pick the recorder, a camera, a day and a time.
+Recordings are offered in pieces of five minutes, for the last 14 days.
+
+A recording starts playing while it is still being fetched from the recorder.
+Skipping ahead works too, but has to wait until the recorder has sent that part.
+
+- Most recorders store H.265, which is passed on as it is. Whether it plays
+  depends on your browser and device. If the picture stays black, try another one,
+  or set the camera to H.264 in the recorder.
+- One recording plays at a time per recorder. Opening another one stops the first.
+
 ## How it works
 
 `dvrip.py` is a standalone asyncio implementation of the protocol, with no Home
@@ -277,6 +290,12 @@ keeps up.
 
 One TCP session is shared by every entity for a device, with requests serialised
 behind a lock, because DVRIP matches replies to requests purely by arrival order.
+
+Recordings are the exception: a recorder accepts one playback per connection and
+refuses every later one with `Ret 103`, so each gets a connection of its own. What
+arrives is video with a small header on every frame and the sound in between.
+`recording.py` takes that apart and works out the timing, ffmpeg repackages it
+without re-encoding the picture, and Home Assistant's HLS player shows it.
 
 ## Known limits
 

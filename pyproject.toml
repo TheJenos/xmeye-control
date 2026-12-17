@@ -36,7 +36,7 @@ combine-as-imports = true
 convention = "pep257"
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["D", "E402", "RUF012", "S101", "S104", "S105", "S106"]
+"tests/*" = ["D", "DTZ", "E402", "RUF012", "S101", "S104", "S105", "S106"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

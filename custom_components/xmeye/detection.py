@@ -27,9 +27,8 @@ _LOGGER = logging.getLogger(__name__)
 # a few snapshots are checked for as long as the motion lasts.
 MAX_SNAPSHOTS = 3
 SNAPSHOT_INTERVAL = 3
-# Snapshots wait their turn behind recording downloads. One that arrives much
-# later no longer shows what set off the alarm.
-# Long enough for a snapshot to time out and the live video to be tried instead.
+# A snapshot that arrives much later no longer shows what set off the alarm. Long
+# enough for one to time out and the live video to be tried instead.
 SNAPSHOT_TIMEOUT = 30
 # Analysis can finish after the motion has, so a detection is held for a while
 # rather than tied to the alarm.
