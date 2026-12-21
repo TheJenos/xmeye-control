@@ -57,7 +57,6 @@ class XmeyePresetSelect(XmeyeChannelEntity, SelectEntity):
     ) -> None:
         """Initialise for ``channel`` with ``preset_count`` selectable presets."""
         super().__init__(coordinator, channel, "ptz_preset")
-        self._attr_translation_placeholders = {"channel": self.channel_title}
         self._attr_options = [str(preset) for preset in range(1, preset_count + 1)]
 
     async def async_select_option(self, option: str) -> None:

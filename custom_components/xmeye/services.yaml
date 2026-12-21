@@ -90,7 +90,6 @@ set_channel_title:
         device:
           integration: xmeye
     channel:
-      required: true
       selector:
         number:
           min: 0
@@ -110,7 +109,6 @@ search_recordings:
         device:
           integration: xmeye
     channel:
-      default: 0
       selector:
         number:
           min: 0

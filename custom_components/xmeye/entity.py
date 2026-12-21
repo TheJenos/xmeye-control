@@ -46,13 +46,33 @@ def _as_str(value: Any) -> str | None:
     return str(value)
 
 
+def channel_device_id(entry_id: str, channel: int) -> str:
+    """Return the identifier of the device that stands for one camera."""
+    return f"{entry_id}_channel_{channel}"
+
+
+def channel_from_device_id(entry_id: str, identifier: str) -> int | None:
+    """Return the channel a camera's device identifier stands for, if any."""
+    prefix = channel_device_id(entry_id, 0)[:-1]
+    rest = identifier.removeprefix(prefix)
+    return int(rest) if rest != identifier and rest.isdigit() else None
+
+
 class XmeyeChannelEntity(XmeyeEntity):
-    """Base entity scoped to one channel of the device."""
+    """Base entity scoped to one channel, on a device of that camera's own."""
 
     def __init__(self, coordinator: XmeyeCoordinator, channel: int, key: str) -> None:
         """Initialise for ``channel``."""
         super().__init__(coordinator, f"{key}_{channel}")
         self._channel = channel
+        entry_id = coordinator.config_entry.entry_id
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, channel_device_id(entry_id, channel))},
+            name=self.channel_title,
+            manufacturer=MANUFACTURER,
+            model="Camera",
+            via_device=(DOMAIN, entry_id),
+        )
 
     @property
     def channel_data(self) -> dict[str, Any]:

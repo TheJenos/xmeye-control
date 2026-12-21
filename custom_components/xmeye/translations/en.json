@@ -54,7 +54,7 @@
         "data_description": {
           "rtsp_template": "Placeholders: {host}, {rtsp_port}, {username}, {password}, {channel} (1-based), {stream}. Only change this if live video does not work.",
           "talk_channel": "-1 sends audio to the device's own speaker output, which is what most firmware supports. Set a channel number only if your device routes talk per camera.",
-          "camera_speakers": "Creates an extra speaker entity per camera so text-to-speech can target one camera instead of the whole recorder.",
+          "camera_speakers": "Creates a speaker for each camera, so text-to-speech can reach one camera instead of the whole recorder. Only cameras with a speaker of their own make a sound.",
           "skip_empty_channels": "Do not create entities for channels that have never shown video. They are added by themselves once a camera is plugged in.",
           "ptz_preset_count": "How many numbered presets to offer per camera in the preset selector. Set to 0 to remove the selector, e.g. for recorders with no PTZ camera.",
           "detection": "When the recorder reports motion, checks snapshots on this computer for people and vehicles, and describes what each camera shows. Switching it on downloads about 23 MB, plus the Python packages it needs, and uses about 175 MB of memory while active. Do not rely on it as a security alarm.",
@@ -67,7 +67,7 @@
   "selector": {
     "camera_speakers": {
       "options": {
-        "ip_cameras": "IP cameras only",
+        "ip_cameras": "Cameras the recorder can talk to",
         "all": "Every channel in use",
         "none": "None, just the recorder"
       }
@@ -76,27 +76,27 @@
   "entity": {
     "binary_sensor": {
       "recording": {
-        "name": "{channel} recording"
+        "name": "Recording"
       },
       "online": {
-        "name": "{channel} signal"
+        "name": "Signal"
       },
       "alarm": {
-        "name": "{channel} alarm"
+        "name": "Alarm"
       },
       "detected_person": {
-        "name": "{channel} person"
+        "name": "Person"
       },
       "detected_vehicle": {
-        "name": "{channel} vehicle"
+        "name": "Vehicle"
       }
     },
     "sensor": {
       "bitrate": {
-        "name": "{channel} bitrate"
+        "name": "Bitrate"
       },
       "description": {
-        "name": "{channel} description"
+        "name": "Description"
       },
       "uptime": {
         "name": "Uptime"
@@ -121,12 +121,12 @@
         "name": "Speaker"
       },
       "camera_speaker": {
-        "name": "{channel} speaker"
+        "name": "Speaker"
       }
     },
     "select": {
       "ptz_preset": {
-        "name": "{channel} preset"
+        "name": "Preset"
       }
     }
   },
@@ -187,11 +187,11 @@
       "fields": {
         "device_id": {
           "name": "Device",
-          "description": "The XMEye device to update."
+          "description": "The XMEye recorder, or one of its cameras."
         },
         "channel": {
           "name": "Channel",
-          "description": "Channel number, starting at 0."
+          "description": "Channel number, starting at 0. Not needed when a camera is chosen."
         },
         "title": {
           "name": "Name",
@@ -205,11 +205,11 @@
       "fields": {
         "device_id": {
           "name": "Device",
-          "description": "The XMEye device to search."
+          "description": "The XMEye recorder, or one of its cameras."
         },
         "channel": {
           "name": "Channel",
-          "description": "Channel number, starting at 0."
+          "description": "Channel number, starting at 0. Not needed when a camera is chosen."
         },
         "start": {
           "name": "Start",
@@ -231,6 +231,12 @@
     },
     "device_not_loaded": {
       "message": "The XMEye device {device_id} is not currently loaded."
+    },
+    "channel_needed": {
+      "message": "Choose a camera, or give a channel number."
+    },
+    "channel_mismatch": {
+      "message": "Channel {channel} is not the chosen camera, which is channel {camera}. Leave the channel out when choosing a camera."
     }
   }
 }

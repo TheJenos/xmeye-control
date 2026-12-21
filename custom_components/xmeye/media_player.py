@@ -37,6 +37,7 @@ from .const import (
     CAMERA_SPEAKERS_ALL,
     CAMERA_SPEAKERS_NONE,
     CONF_CAMERA_SPEAKERS,
+    CONF_SKIP_EMPTY_CHANNELS,
     CONF_TALK_CHANNEL,
     DEFAULT_CAMERA_SPEAKERS,
     DEFAULT_USERNAME,
@@ -60,12 +61,16 @@ async def async_setup_entry(
     entities: list[MediaPlayerEntity] = [XmeyeDeviceSpeaker(coordinator)]
 
     mode = entry.options.get(CONF_CAMERA_SPEAKERS, DEFAULT_CAMERA_SPEAKERS)
+    skip_empty = entry.options.get(CONF_SKIP_EMPTY_CHANNELS, True)
     if mode != CAMERA_SPEAKERS_NONE:
         entities.extend(
             XmeyeCameraSpeaker(coordinator, cam["channel"])
             for cam in coordinator.data.cameras
             if cam["type"] == "ip"
-            or (mode == CAMERA_SPEAKERS_ALL and cam["type"] != "empty")
+            or (
+                not (skip_empty and cam["type"] == "empty")
+                and (mode == CAMERA_SPEAKERS_ALL or coordinator.camera_talk)
+            )
         )
 
     async_add_entities(entities)
@@ -170,15 +175,26 @@ class XmeyeSpeakerBase(MediaPlayerEntity):
             self._current_media = None
             self.async_write_ha_state()
 
-    async def _async_send_via(
+    async def _async_talk(
         self, client: DvripClient, alaw: bytes, channel: int | None
     ) -> None:
-        """Open the talk channel on ``client``, push the samples, close it."""
-        await client.start_talk(channel)
+        """Play the samples over ``client``, a connection of their own.
+
+        Recorders let a connection talk once. Stopping does not free it, only
+        closing the connection does, so it is closed here whatever happens.
+        """
         try:
-            await client.send_alaw(alaw, cancel=self._cancel)
+            await client.connect()
+            await client.login()
+            if self._cancel.is_set():
+                return
+            await client.start_talk(channel)
+            try:
+                await client.send_alaw(alaw, cancel=self._cancel)
+            finally:
+                await client.stop_talk()
         finally:
-            await client.stop_talk()
+            await client.close()
 
     async def _async_transcode(self, url: str) -> bytes:
         """Run ffmpeg to produce raw 8 kHz mono A-law samples from ``url``."""
@@ -239,9 +255,10 @@ class XmeyeDeviceSpeaker(XmeyeEntity, XmeyeSpeakerBase):
         return int(value) if value is not None and int(value) >= 0 else None
 
     async def _async_deliver(self, alaw: bytes) -> None:
-        """Send the audio over the shared recorder session."""
-        client = await self.coordinator.async_ensure_connected()
-        await self._async_send_via(client, alaw, self._talk_channel)
+        """Send the audio through the recorder."""
+        await self._async_talk(
+            self.coordinator.create_client(), alaw, self._talk_channel
+        )
 
 
 class XmeyeCameraSpeaker(XmeyeChannelEntity, XmeyeSpeakerBase):
@@ -253,8 +270,8 @@ class XmeyeCameraSpeaker(XmeyeChannelEntity, XmeyeSpeakerBase):
     * **direct** — open a session to the camera's own IP address and talk to it
       as a standalone device. Reliable wherever the camera is reachable, which
       is the usual case for IP cameras behind an NVR on the same LAN.
-    * **channel** — ask the recorder to route talk to that channel. Supported by
-      a minority of firmware; the rest answer ``Ret 103``.
+    * **channel** — ask the recorder to send the sound to that camera. Recorders
+      that can say so in SystemFunction (``SupportAcrossIPCTalk``).
 
     Rather than make the user find out which, both are tried in turn and the one
     that worked is remembered for subsequent playbacks.
@@ -266,7 +283,6 @@ class XmeyeCameraSpeaker(XmeyeChannelEntity, XmeyeSpeakerBase):
         """Initialise the speaker for ``channel``."""
         super().__init__(coordinator, channel, "speaker")
         self._init_playback()
-        self._attr_translation_placeholders = {"channel": self.channel_title}
         self._route: str | None = None
 
     @property
@@ -290,6 +306,8 @@ class XmeyeCameraSpeaker(XmeyeChannelEntity, XmeyeSpeakerBase):
         """Try each supported route until one delivers the audio."""
         failures: list[str] = []
         for route in self._candidate_routes():
+            if self._cancel.is_set():
+                return
             try:
                 if route == ROUTE_DIRECT:
                     await self._async_deliver_direct(alaw)
@@ -300,7 +318,9 @@ class XmeyeCameraSpeaker(XmeyeChannelEntity, XmeyeSpeakerBase):
                 if self._route == route:
                     self._route = None  # the remembered route stopped working
                 continue
-            self._route = route
+            if not self._cancel.is_set():
+                # Only a route that played the sound to the end is known to work.
+                self._route = route
             return
 
         raise HomeAssistantError(
@@ -325,14 +345,8 @@ class XmeyeCameraSpeaker(XmeyeChannelEntity, XmeyeSpeakerBase):
             or entry.data.get(CONF_USERNAME, DEFAULT_USERNAME),
             password=camera.get("password") or entry.data.get(CONF_PASSWORD, ""),
         )
-        try:
-            await client.connect()
-            await client.login()
-            await self._async_send_via(client, alaw, None)
-        finally:
-            await client.close()
+        await self._async_talk(client, alaw, None)
 
     async def _async_deliver_via_recorder(self, alaw: bytes) -> None:
         """Ask the recorder to route talk to this channel."""
-        client = await self.coordinator.async_ensure_connected()
-        await self._async_send_via(client, alaw, self._channel)
+        await self._async_talk(self.coordinator.create_client(), alaw, self._channel)

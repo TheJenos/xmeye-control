@@ -14,6 +14,16 @@ from custom_components.xmeye import coordinator as module
 from custom_components.xmeye.coordinator import XmeyeCoordinator
 from custom_components.xmeye.dvrip import DvripConnectionError, DvripError
 
+from .conftest import FakeDevices
+
+
+def use_devices(monkeypatch: pytest.MonkeyPatch, devices: FakeDevices) -> None:
+    """Give the integration ``devices`` as Home Assistant's device registry."""
+    monkeypatch.setattr(xmeye.dr, "async_get", lambda _: devices)
+    monkeypatch.setattr(
+        xmeye.dr, "async_entries_for_config_entry", lambda d, _: list(d.devices)
+    )
+
 
 class FakeClient:
     """Takes snapshots, or fails with ``error``."""
@@ -175,6 +185,9 @@ async def test_a_new_camera_is_remembered_and_adds_its_entities(
     )
     monkeypatch.setattr(xmeye, "XmeyeCoordinator", FakeCoordinator)
     monkeypatch.setattr(xmeye, "async_register_services", lambda _: None)
+    use_devices(monkeypatch, FakeDevices())
+    entry.entry_id = "entry123"
+    FakeCoordinator.device_name = "NVR"
 
     await xmeye.async_setup_entry(hass, entry)
     assert entry.data == {"host": "x", "seen_channels": [0, 2]}
@@ -187,3 +200,120 @@ async def test_a_new_camera_is_remembered_and_adds_its_entities(
     listeners[0]()
     assert entry.data["seen_channels"] == [0, 1, 2]
     assert len(events) == 3
+
+
+@pytest.mark.parametrize(
+    ("functions", "expected"),
+    [
+        ({"OtherFunction": {"SupportAcrossIPCTalk": True}}, True),
+        ({"OtherFunction": {"SupportAcrossIPCTalk": False}}, False),
+        ({"OtherFunction": {}}, False),
+        ({}, False),
+        (None, False),
+        ([], False),
+    ],
+)
+def test_whether_the_recorder_can_talk_to_its_cameras(
+    functions: Any, expected: bool
+) -> None:
+    assert module._supports_camera_talk(functions) is expected
+
+
+async def test_new_camera_devices_start_in_the_recorders_area(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    devices = FakeDevices()
+    recorder = devices.add({("xmeye", "entry123")})
+    recorder.area_id = "garage"
+    kept = devices.add({("xmeye", "entry123_channel_0")}, recorder.id)
+    kept.area_id = None  # cleared by the user on purpose
+
+    async def forward(entry: Any, platforms: Any) -> None:
+        devices.add({("xmeye", "entry123_channel_1")}, recorder.id)
+        devices.add({("other", "x")})
+
+    class FakeCoordinator:
+        device_name = "NVR"
+
+        def __init__(self, hass: Any, entry: Any) -> None:
+            self.client = SimpleNamespace(seen_channels=set())
+
+        async def async_config_entry_first_refresh(self) -> None: ...
+
+        def async_add_listener(self, listener: Any) -> None: ...
+
+    entry = SimpleNamespace(
+        entry_id="entry123",
+        data={},
+        options={},
+        async_on_unload=lambda _: None,
+        add_update_listener=lambda _: None,
+    )
+    hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_update_entry=lambda *_, **__: None,
+            async_forward_entry_setups=forward,
+        )
+    )
+    monkeypatch.setattr(xmeye, "XmeyeCoordinator", FakeCoordinator)
+    monkeypatch.setattr(xmeye, "async_register_services", lambda _: None)
+    use_devices(monkeypatch, devices)
+
+    await xmeye.async_setup_entry(hass, entry)
+    assert [d.area_id for d in devices.devices] == ["garage", None, "garage", None]
+
+
+@pytest.mark.parametrize(
+    ("identifier", "camera_type", "removable"),
+    [
+        ("entry123", "analog", False),
+        ("entry123_channel_1", "analog", False),
+        ("entry123_channel_1", "empty", True),
+        ("entry123_channel_9", "", True),
+    ],
+)
+async def test_only_a_camera_that_is_gone_can_be_removed(
+    identifier: str, camera_type: str, removable: bool
+) -> None:
+    cameras = [{"channel": 1, "type": camera_type}] if camera_type else []
+    data = SimpleNamespace(
+        camera=lambda channel: next((c for c in cameras if c["channel"] == channel), {})
+    )
+    entry = SimpleNamespace(
+        entry_id="entry123", runtime_data=SimpleNamespace(data=data)
+    )
+    device = SimpleNamespace(identifiers={("xmeye", identifier)})
+    assert (
+        await xmeye.async_remove_config_entry_device(None, entry, device) is removable
+    )
+
+
+async def test_camera_talk_is_asked_until_the_recorder_answers() -> None:
+    coordinator = object.__new__(XmeyeCoordinator)
+    coordinator.data = None
+    coordinator.config_entry = SimpleNamespace(entry_id="entry123")
+    reloads: list[str] = []
+    coordinator.hass = SimpleNamespace(
+        config_entries=SimpleNamespace(async_schedule_reload=reloads.append)
+    )
+    answers: list[Any] = [
+        DvripConnectionError("timed out"),
+        {"OtherFunction": {"SupportAcrossIPCTalk": True}},
+    ]
+
+    class Client:
+        async def system_function(self) -> Any:
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    await coordinator._async_read_camera_talk(Client())
+    assert not coordinator._camera_talk_known
+    assert coordinator.camera_talk is False
+
+    coordinator.data = SimpleNamespace()  # set up meanwhile, without speakers
+    await coordinator._async_read_camera_talk(Client())
+    assert coordinator._camera_talk_known
+    assert coordinator.camera_talk is True
+    assert reloads == ["entry123"]

@@ -77,7 +77,6 @@ class XmeyeBitrateSensor(XmeyeChannelEntity, SensorEntity):
     def __init__(self, coordinator: XmeyeCoordinator, channel: int) -> None:
         """Initialise for ``channel``."""
         super().__init__(coordinator, channel, "bitrate")
-        self._attr_translation_placeholders = {"channel": self.channel_title}
 
     @property
     def native_value(self) -> int | None:
@@ -96,7 +95,6 @@ class XmeyeDescriptionSensor(XmeyeChannelEntity, SensorEntity):
         """Initialise for ``channel``."""
         super().__init__(coordinator, channel, "description")
         self._detection = detection
-        self._attr_translation_placeholders = {"channel": self.channel_title}
 
     @property
     def native_value(self) -> str | None:

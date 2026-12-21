@@ -50,7 +50,6 @@ class XmeyeRecordingSensor(XmeyeChannelEntity, BinarySensorEntity):
     def __init__(self, coordinator: XmeyeCoordinator, channel: int) -> None:
         """Initialise for ``channel``."""
         super().__init__(coordinator, channel, "recording")
-        self._attr_translation_placeholders = {"channel": self.channel_title}
 
     @property
     def is_on(self) -> bool:
@@ -68,7 +67,6 @@ class XmeyeOnlineSensor(XmeyeChannelEntity, BinarySensorEntity):
     def __init__(self, coordinator: XmeyeCoordinator, channel: int) -> None:
         """Initialise for ``channel``."""
         super().__init__(coordinator, channel, "online")
-        self._attr_translation_placeholders = {"channel": self.channel_title}
 
     @property
     def available(self) -> bool:
@@ -98,7 +96,6 @@ class XmeyeMotionSensor(XmeyeChannelEntity, BinarySensorEntity):
     def __init__(self, coordinator: XmeyeCoordinator, channel: int) -> None:
         """Initialise for ``channel``."""
         super().__init__(coordinator, channel, "alarm")
-        self._attr_translation_placeholders = {"channel": self.channel_title}
 
     @property
     def _alarm(self) -> dict[str, Any]:
@@ -137,7 +134,6 @@ class XmeyeDetectionSensor(XmeyeChannelEntity, BinarySensorEntity):
         self._detection = detection
         self._label = label
         self._attr_translation_key = f"detected_{label}"
-        self._attr_translation_placeholders = {"channel": self.channel_title}
 
     @property
     def is_on(self) -> bool:

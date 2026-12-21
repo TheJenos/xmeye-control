@@ -25,6 +25,9 @@ The headline feature: **your DVR becomes a Home Assistant speaker.** Point
 | `sensor` | Per-channel bitrate and, optionally, a *description* of the picture; device uptime; storage total / free / used |
 | `button` | Reboot |
 
+Each camera is a device of its own, connected through the recorder, with its
+camera, sensors and speaker on it.
+
 Plus the recordings on the device's disk in the media browser, and services for
 PTZ, renaming channels, setting the device clock and searching recordings.
 
@@ -71,7 +74,7 @@ number to identify the device.
 | Stream quality | Sub stream | Main stream is sharper but much heavier |
 | RTSP URL template | see below | Only touch this if live video fails |
 | Talk channel | -1 | -1 = the recorder's own speaker output |
-| Speakers for individual cameras | IP cameras only | Also *every channel in use*, or *none* |
+| Speakers for individual cameras | Cameras the recorder can talk to | Also *every channel in use*, or *none* |
 | Hide unused channels | on | Skip channels with no camera attached |
 | Describe cameras and detect people and vehicles | off | Experimental, see [below](#descriptions-and-detection-experimental) |
 | Detection cutoff | 0.4 | How certain a detection must be, 0.3 to 0.9 |
@@ -92,8 +95,8 @@ and streamed to the speaker in real time.
 You get two kinds of speaker entity:
 
 - **`media_player.<device>_speaker`** — the recorder's own audio output.
-- **`media_player.<device>_<camera>_speaker`** — one per camera, so you can
-  speak through a *single* camera rather than the whole site.
+- **`media_player.<camera>_speaker`** — one per camera, so you can speak
+  through a *single* camera rather than the whole site.
 
 Point TTS at whichever you want:
 
@@ -103,7 +106,7 @@ target:
   entity_id: tts.google_translate_en_com
 data:
   # One camera only — the person at the driveway hears this, nobody else
-  media_player_entity_id: media_player.nvr_driveway_speaker
+  media_player_entity_id: media_player.driveway_speaker
   message: Please leave the package at the door.
 ```
 
@@ -112,7 +115,7 @@ A doorbell chime, or anything else from a media source:
 ```yaml
 action: media_player.play_media
 target:
-  entity_id: media_player.nvr_driveway_speaker
+  entity_id: media_player.driveway_speaker
 data:
   media_content_id: media-source://media_source/local/doorbell.mp3
   media_content_type: music
@@ -128,7 +131,7 @@ entirely down to firmware:
 | Route | What happens |
 | --- | --- |
 | `direct` | Home Assistant opens its own session to the camera's IP address and uses its speaker. Reliable wherever the camera is reachable. |
-| `channel` | The recorder is asked to route talk to that channel. Only some firmware supports it; the rest answer `Ret 103`. |
+| `channel` | The recorder is asked to send the sound to that camera. Recorders that can do this say so, and then every camera in use gets a speaker. |
 
 You don't have to know which. Both are tried in turn, and whichever worked is
 remembered for next time — visible in the entity's `talk_route` attribute. If
@@ -140,10 +143,10 @@ masks stored camera passwords on read, so the fallback is the normal case — it
 works out of the box for kit sold as a bundle. If a camera has its own separate
 password, add that camera to Home Assistant as its own XMEye device.
 
-> **Analog channels have no speaker of their own.** On a DVR, audio out is a
-> single physical jack on the recorder, which is why camera speakers default to
-> IP cameras only. Set the option to *every channel in use* if you want to try
-> per-channel talk on analog channels anyway.
+> **Not every camera has a speaker.** The sound only comes out of cameras that
+> have one. On a DVR with analog cameras, audio out is usually a single jack on
+> the recorder. Set the option to *every channel in use* to try per-camera talk
+> on a recorder that does not say it supports it.
 
 ## PTZ
 
@@ -177,12 +180,12 @@ your Home Assistant machine. Pictures are not uploaded.
 ```yaml
 triggers:
   - trigger: state
-    entity_id: binary_sensor.nvr_driveway_person
+    entity_id: binary_sensor.driveway_person
     to: "on"
 actions:
   - action: notify.notify
     data:
-      message: "Driveway: {{ states('sensor.nvr_driveway_description') }}"
+      message: "Driveway: {{ states('sensor.driveway_description') }}"
 ```
 
 The person and vehicle sensors stay on for 30 seconds after the last detection.
@@ -291,11 +294,13 @@ keeps up.
 One TCP session is shared by every entity for a device, with requests serialised
 behind a lock, because DVRIP matches replies to requests purely by arrival order.
 
-Recordings are the exception: a recorder accepts one playback per connection and
-refuses every later one with `Ret 103`, so each gets a connection of its own. What
-arrives is video with a small header on every frame and the sound in between.
-`recording.py` takes that apart and works out the timing, ffmpeg repackages it
-without re-encoding the picture, and Home Assistant's HLS player shows it.
+Talking and recordings are the exceptions. A recorder lets a connection talk
+once, and play back once, and refuses every later try with `Ret 103` until the
+connection is closed. So each sound and each recording gets a connection of its
+own. A recording arrives as video with a small header on every frame and the
+sound in between. `recording.py` takes that apart and works out the timing,
+ffmpeg repackages it without re-encoding the picture, and Home Assistant's HLS
+player shows it.
 
 ## Known limits
 
@@ -304,9 +309,10 @@ without re-encoding the picture, and Home Assistant's HLS player shows it.
 - **Uptime units vary.** `DeviceRunTime` is minutes on the firmware this was
   built against, but Xiongmai is not consistent across OEMs.
 - **Talk is one-way.** Home Assistant → device only. There is no audio return.
-- **One speaker at a time per recorder.** The `channel` route shares the single
-  recorder session, so two camera speakers using it will contend. Cameras on the
-  `direct` route each get their own session and are independent.
+- **Camera speakers may all sound in one place.** A recorder can accept sound
+  for a camera and still play it through a single speaker. Each sound gets a
+  connection of its own, and whether two can play at once is up to the
+  recorder.
 - **Snapshots go over DVRIP**, not HTTP, so they share the control connection
   and are rate-limited by it.
 

@@ -79,7 +79,8 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
 
     A single TCP session is shared by every entity: the protocol serialises
     request/reply by arrival order, so one connection with an internal lock is
-    both simpler and kinder to the device than a socket per entity.
+    both simpler and kinder to the device than a socket per entity. Talking and
+    recordings are the exceptions; see create_client().
     """
 
     config_entry: XmeyeConfigEntry
@@ -88,6 +89,10 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
     detection: MotionDetection | None = None
     # The recording being watched, if any.
     playback: RecordingPlayback | None = None
+    # Whether the recorder says it can send sound to its cameras, and whether it
+    # has answered that yet.
+    camera_talk: bool = False
+    _camera_talk_known: bool = False
 
     def __init__(self, hass: HomeAssistant, entry: XmeyeConfigEntry) -> None:
         """Initialise the coordinator from a config entry."""
@@ -130,7 +135,8 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
     def create_client(self) -> DvripClient:
         """Return a new client for the recorder, not connected yet.
 
-        For what needs a connection of its own; see DvripClient.stream_recording().
+        For what needs a connection of its own: a recorder lets a connection talk
+        once, and play back once, and only closing the connection frees it.
         """
         return DvripClient(
             host=self.host,
@@ -229,6 +235,21 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
         await super().async_shutdown()
         await self.client.close()
 
+    async def _async_read_camera_talk(self, client: DvripClient) -> None:
+        """Find out whether the recorder can talk to its cameras.
+
+        Asked again on later polls until it answers, as speakers depend on it.
+        """
+        functions = await safe_call(client.system_function(), None)
+        if not isinstance(functions, dict):
+            return
+        self._camera_talk_known = True
+        talk = _supports_camera_talk(functions)
+        if self.data is not None and talk != self.camera_talk:
+            # The speakers were set up without knowing.
+            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+        self.camera_talk = talk
+
     async def _async_update_data(self) -> XmeyeData:
         """Poll the device for channel state, system info and storage."""
         try:
@@ -237,6 +258,8 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
             system_info = await client.system_info()
             storage = await safe_call(client.storage_info(), [])
             work_state = await safe_call(client.work_state(), {})
+            if not self._camera_talk_known:
+                await self._async_read_camera_talk(client)
         except DvripAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except DvripError as err:
@@ -254,6 +277,16 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
             # to empty on every refresh.
             motion=self.data.motion if self.data else {},
         )
+
+
+def _supports_camera_talk(functions: Any) -> bool:
+    """Whether SystemFunction says talk can reach the cameras behind a recorder."""
+    if not isinstance(functions, dict):
+        return False
+    return any(
+        isinstance(group, dict) and group.get("SupportAcrossIPCTalk") is True
+        for group in functions.values()
+    )
 
 
 def _flatten_storage(storage: Any) -> list[dict[str, Any]]:

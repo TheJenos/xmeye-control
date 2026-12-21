@@ -30,6 +30,7 @@ from .const import (
 )
 from .coordinator import XmeyeCoordinator
 from .dvrip import DvripError
+from .entity import channel_device_id, channel_from_device_id
 
 ATTR_DEVICE_ID = "device_id"
 ATTR_TITLE = "title"
@@ -41,16 +42,14 @@ SET_TIME_SCHEMA = BASE_SCHEMA.extend({vol.Optional(ATTR_TIME): cv.datetime})
 
 SET_CHANNEL_TITLE_SCHEMA = BASE_SCHEMA.extend(
     {
-        vol.Required(ATTR_CHANNEL): vol.All(vol.Coerce(int), vol.Range(min=0)),
+        vol.Optional(ATTR_CHANNEL): vol.All(vol.Coerce(int), vol.Range(min=0)),
         vol.Required(ATTR_TITLE): cv.string,
     }
 )
 
 SEARCH_RECORDINGS_SCHEMA = BASE_SCHEMA.extend(
     {
-        vol.Optional(ATTR_CHANNEL, default=0): vol.All(
-            vol.Coerce(int), vol.Range(min=0)
-        ),
+        vol.Optional(ATTR_CHANNEL): vol.All(vol.Coerce(int), vol.Range(min=0)),
         vol.Required(ATTR_START): cv.datetime,
         vol.Required(ATTR_END): cv.datetime,
     }
@@ -59,6 +58,34 @@ SEARCH_RECORDINGS_SCHEMA = BASE_SCHEMA.extend(
 
 def _coordinator_for_device(hass: HomeAssistant, device_id: str) -> XmeyeCoordinator:
     """Resolve a device id from the service target to its coordinator."""
+    return _target(hass, device_id)[0]
+
+
+def _channel(hass: HomeAssistant, call: ServiceCall, default: int | None = None) -> int:
+    """Return the channel a call is about: as given, or the chosen camera's."""
+    camera = _target(hass, call.data[ATTR_DEVICE_ID])[1]
+    if (channel := call.data.get(ATTR_CHANNEL)) is not None:
+        if camera is not None and channel != camera:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="channel_mismatch",
+                translation_placeholders={
+                    "channel": str(channel),
+                    "camera": str(camera),
+                },
+            )
+        return channel
+    if camera is not None:
+        return camera
+    if default is not None:
+        return default
+    raise ServiceValidationError(
+        translation_domain=DOMAIN, translation_key="channel_needed"
+    )
+
+
+def _target(hass: HomeAssistant, device_id: str) -> tuple[XmeyeCoordinator, int | None]:
+    """Resolve a device id to its coordinator, and to a channel for a camera."""
     device = dr.async_get(hass).async_get(device_id)
     if device is None:
         raise ServiceValidationError(
@@ -73,7 +100,17 @@ def _coordinator_for_device(hass: HomeAssistant, device_id: str) -> XmeyeCoordin
             and entry.domain == DOMAIN
             and entry.state is ConfigEntryState.LOADED
         ):
-            return entry.runtime_data
+            channel = next(
+                (
+                    found
+                    for domain, identifier in device.identifiers
+                    if domain == DOMAIN
+                    and (found := channel_from_device_id(entry_id, identifier))
+                    is not None
+                ),
+                None,
+            )
+            return entry.runtime_data, channel
     raise ServiceValidationError(
         translation_domain=DOMAIN,
         translation_key="device_not_loaded",
@@ -97,15 +134,22 @@ def async_register_services(hass: HomeAssistant) -> None:
     async def _set_channel_title(call: ServiceCall) -> None:
         """Rename a channel on the device."""
         coordinator = _coordinator_for_device(hass, call.data[ATTR_DEVICE_ID])
-        channel = call.data[ATTR_CHANNEL]
+        channel = _channel(hass, call)
         title = call.data[ATTR_TITLE]
         await _run(coordinator, lambda c: c.set_channel_title(channel, title))
+        devices = dr.async_get(hass)
+        entry_id = coordinator.config_entry.entry_id
+        if device := devices.async_get_device(
+            identifiers={(DOMAIN, channel_device_id(entry_id, channel))}
+        ):
+            # A name the user gave the device in Home Assistant still wins.
+            devices.async_update_device(device.id, name=title)
         await coordinator.async_request_refresh()
 
     async def _search_recordings(call: ServiceCall) -> ServiceResponse:
         """Return the recordings stored for a channel in a time range."""
         coordinator = _coordinator_for_device(hass, call.data[ATTR_DEVICE_ID])
-        channel = call.data[ATTR_CHANNEL]
+        channel = _channel(hass, call, default=0)
         start: datetime = call.data[ATTR_START]
         end: datetime = call.data[ATTR_END]
         files = await _run(

@@ -21,3 +21,42 @@ for _name in ("dvrip", "recording"):
     _module = importlib.util.module_from_spec(_spec)
     sys.modules[f"xmeye_{_name}"] = _module
     _spec.loader.exec_module(_module)
+
+
+class FakeDevice:
+    """A device registry entry, as much as the integration uses."""
+
+    def __init__(self, identifiers: set, via_device_id: str | None = None) -> None:
+        self.id = f"device{FakeDevices.made}"
+        FakeDevices.made += 1
+        self.identifiers = identifiers
+        self.via_device_id = via_device_id
+        self.area_id: str | None = None
+        self.name: str | None = None
+
+
+class FakeDevices:
+    """A device registry with only what the integration uses."""
+
+    made = 0
+
+    def __init__(self) -> None:
+        self.devices: list[FakeDevice] = []
+
+    def add(self, identifiers: set, via_device_id: str | None = None) -> FakeDevice:
+        self.devices.append(FakeDevice(identifiers, via_device_id))
+        return self.devices[-1]
+
+    def async_get_or_create(self, *, identifiers: set, **_: object) -> FakeDevice:
+        return self.async_get_device(identifiers=identifiers) or self.add(identifiers)
+
+    def async_get_device(self, *, identifiers: set) -> FakeDevice | None:
+        return next((d for d in self.devices if d.identifiers & identifiers), None)
+
+    def async_get(self, device_id: str) -> FakeDevice | None:
+        return next((d for d in self.devices if d.id == device_id), None)
+
+    def async_update_device(self, device_id: str, **changes: object) -> None:
+        device = self.async_get(device_id)
+        for key, value in changes.items():
+            setattr(device, key, value)

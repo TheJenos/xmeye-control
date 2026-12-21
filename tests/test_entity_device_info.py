@@ -12,7 +12,12 @@ import pytest
 
 pytest.importorskip("homeassistant")
 
-from custom_components.xmeye.entity import XmeyeEntity
+from custom_components.xmeye.entity import (
+    XmeyeChannelEntity,
+    XmeyeEntity,
+    channel_device_id,
+    channel_from_device_id,
+)
 
 
 class FakeEntry:
@@ -22,6 +27,9 @@ class FakeEntry:
 class FakeData:
     def __init__(self, system_info: dict[str, Any]) -> None:
         self.system_info = system_info
+
+    def camera(self, channel: int) -> dict[str, Any]:
+        return {"channel": channel, "title": "Front" if channel == 0 else ""}
 
 
 class FakeCoordinator:
@@ -65,3 +73,22 @@ def test_already_string_fields_pass_through_unchanged() -> None:
 
     assert info["model"] == "NVR8-4080"
     assert info["serial_number"] == "ABC123"
+
+
+def test_each_camera_has_a_device_of_its_own() -> None:
+    coordinator = FakeCoordinator({"DeviceType": "NVR8-4080"})
+    front = XmeyeChannelEntity(coordinator, 0, "test").device_info
+    assert front["identifiers"] == {("xmeye", "entry123_channel_0")}
+    assert front["name"] == "Front"
+    assert front["via_device"] == ("xmeye", "entry123")
+    unnamed = XmeyeChannelEntity(coordinator, 4, "test").device_info
+    assert unnamed["name"] == "Channel 5"
+
+
+def test_camera_device_identifiers_lead_back_to_their_channel() -> None:
+    for channel in (0, 7, 12):
+        identifier = channel_device_id("entry123", channel)
+        assert channel_from_device_id("entry123", identifier) == channel
+    assert channel_from_device_id("entry123", "entry123") is None
+    assert channel_from_device_id("entry123", "other_channel_1") is None
+    assert channel_from_device_id("entry123", "entry123_channel_x") is None

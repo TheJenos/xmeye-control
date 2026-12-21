@@ -19,6 +19,8 @@ from custom_components.xmeye.const import (
 from custom_components.xmeye.dvrip import DvripError
 from custom_components.xmeye.media_player import (
     XmeyeCameraSpeaker,
+    XmeyeDeviceSpeaker,
+    async_setup_entry,
 )
 from homeassistant.exceptions import HomeAssistantError
 
@@ -71,12 +73,43 @@ class FakeCoordinator:
     def __init__(self, cameras: list[dict[str, Any]]) -> None:
         self.config_entry = FakeEntry()
         self.data = FakeData(cameras)
-        self.recorder_client = object()
-        self.ensure_calls = 0
+        self.camera_talk = False
+        self.clients: list[TalkClient] = []
 
-    async def async_ensure_connected(self) -> Any:
-        self.ensure_calls += 1
-        return self.recorder_client
+    def create_client(self) -> TalkClient:
+        self.clients.append(TalkClient(refuse_second_claim=True))
+        return self.clients[-1]
+
+
+class TalkClient:
+    """Talks like a recorder: one claim per connection, ever."""
+
+    def __init__(self, refuse_second_claim: bool = False, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.refuse_second_claim = refuse_second_claim
+        self.claims: list[int | None] = []
+        self.sent = 0
+        self.connected = False
+        self.closed = False
+
+    async def connect(self) -> None:
+        self.connected = True
+
+    async def login(self) -> None: ...
+
+    async def start_talk(self, channel: int | None = None) -> None:
+        if self.claims and self.refuse_second_claim:
+            raise DvripError("OPTalk claim failed: Request not permitted", 103)
+        self.claims.append(channel)
+
+    async def send_alaw(self, alaw: bytes, cancel: Any = None) -> int:
+        self.sent += len(alaw)
+        return 1
+
+    async def stop_talk(self) -> None: ...
+
+    async def close(self) -> None:
+        self.closed = True
 
 
 def make_speaker(channel: int = 0) -> XmeyeCameraSpeaker:
@@ -175,25 +208,18 @@ async def test_direct_route_uses_camera_then_recorder_credentials(
     speaker = make_speaker(0)
     built: dict[str, Any] = {}
 
-    class FakeClient:
-        def __init__(self, **kwargs: Any) -> None:
-            built.update(kwargs)
+    clients: list[TalkClient] = []
 
-        async def connect(self) -> None: ...
-        async def login(self) -> None: ...
-        async def start_talk(self, channel: int | None = None) -> None:
-            built["talk_channel"] = channel
+    def build(**kwargs: Any) -> TalkClient:
+        built.update(kwargs)
+        clients.append(TalkClient(**kwargs))
+        return clients[-1]
 
-        async def send_alaw(self, alaw: bytes, cancel: Any = None) -> int:
-            built["sent"] = len(alaw)
-            return 1
-
-        async def stop_talk(self) -> None: ...
-        async def close(self) -> None:
-            built["closed"] = True
-
-    monkeypatch.setattr("custom_components.xmeye.media_player.DvripClient", FakeClient)
+    monkeypatch.setattr("custom_components.xmeye.media_player.DvripClient", build)
     await speaker._async_deliver_direct(b"\x55" * 320)
+    built["talk_channel"] = clients[0].claims[0]
+    built["sent"] = clients[0].sent
+    built["closed"] = clients[0].closed
 
     assert built["host"] == "192.168.1.50"
     assert built["port"] == 34567
@@ -203,3 +229,101 @@ async def test_direct_route_uses_camera_then_recorder_credentials(
     assert built["talk_channel"] is None
     assert built["sent"] == 320
     assert built["closed"] is True
+
+
+async def test_recorder_speaker_plays_every_time() -> None:
+    """The recorder refuses a second sound on a connection, so each gets one."""
+    coordinator = FakeCoordinator([ANALOG_CHANNEL])
+    speaker = XmeyeDeviceSpeaker(coordinator)
+    for _ in range(3):
+        await speaker._async_deliver(b"\x55" * 320)
+    assert len(coordinator.clients) == 3
+    assert all(c.claims == [None] and c.sent == 320 for c in coordinator.clients)
+    assert all(c.closed for c in coordinator.clients)
+
+
+async def test_camera_speaker_through_the_recorder_plays_every_time() -> None:
+    coordinator = FakeCoordinator([ANALOG_CHANNEL])
+    speaker = XmeyeCameraSpeaker(coordinator, 1)
+    for _ in range(2):
+        await speaker._async_deliver(b"\x55" * 320)
+    assert [c.claims for c in coordinator.clients] == [[1], [1]]
+    assert speaker._route == ROUTE_CHANNEL
+
+
+async def test_connection_is_closed_when_talking_fails() -> None:
+    coordinator = FakeCoordinator([ANALOG_CHANNEL])
+    speaker = XmeyeDeviceSpeaker(coordinator)
+    client = TalkClient()
+
+    async def refuse(channel: int | None = None) -> None:
+        raise DvripError("OPTalk claim failed: Request not permitted", 103)
+
+    client.start_talk = refuse
+    with pytest.raises(DvripError):
+        await speaker._async_talk(client, b"\x55" * 320, None)
+    assert client.closed
+
+
+@pytest.mark.parametrize(
+    ("mode", "camera_talk", "expected"),
+    [
+        ("ip_cameras", False, ["speaker", "speaker_0"]),
+        ("ip_cameras", True, ["speaker", "speaker_0", "speaker_1"]),
+        ("all", False, ["speaker", "speaker_0", "speaker_1"]),
+        ("none", True, ["speaker"]),
+    ],
+)
+async def test_which_cameras_get_a_speaker(
+    mode: str, camera_talk: bool, expected: list[str]
+) -> None:
+    empty = {**ANALOG_CHANNEL, "channel": 2, "type": "empty", "title": ""}
+    coordinator = FakeCoordinator([IP_CAMERA, ANALOG_CHANNEL, empty])
+    coordinator.camera_talk = camera_talk
+    entry = type("Entry", (), {"runtime_data": coordinator, "options": {}})()
+    entry.options = {"camera_speakers": mode}
+    coordinator.config_entry.options = entry.options
+    added: list[Any] = []
+    await async_setup_entry(None, entry, added.extend)
+    assert [e.unique_id.removeprefix("entry123_") for e in added] == expected
+
+
+def test_camera_speaker_is_on_the_camera_device() -> None:
+    info = make_speaker(1).device_info
+    assert info["identifiers"] == {("xmeye", "entry123_channel_1")}
+    assert info["name"] == "Garage"
+    assert info["via_device"] == ("xmeye", "entry123")
+
+
+async def test_stopping_before_the_sound_starts_plays_nothing() -> None:
+    coordinator = FakeCoordinator([IP_CAMERA])
+    speaker = XmeyeCameraSpeaker(coordinator, 0)
+    speaker._cancel.set()
+    tried: list[str] = []
+
+    async def deliver(alaw: bytes) -> None:
+        tried.append("route")
+
+    speaker._async_deliver_direct = deliver
+    speaker._async_deliver_via_recorder = deliver
+    await speaker._async_deliver(b"\x55" * 320)
+    assert tried == []
+
+    client = TalkClient()
+    await speaker._async_talk(client, b"\x55" * 320, None)
+    assert client.claims == [] and client.closed
+
+
+async def test_a_route_stopped_halfway_is_not_remembered() -> None:
+    speaker = make_speaker(0)
+
+    async def direct(alaw: bytes) -> None:
+        raise DvripError("cannot connect")
+
+    async def recorder(alaw: bytes) -> None:
+        speaker._cancel.set()  # stopped while playing
+
+    speaker._async_deliver_direct = direct
+    speaker._async_deliver_via_recorder = recorder
+    await speaker._async_deliver(b"\x55" * 320)
+    assert speaker._route is None

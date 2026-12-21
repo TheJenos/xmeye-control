@@ -80,7 +80,8 @@ class XmeyeCamera(XmeyeChannelEntity, Camera):
         """Initialise the camera for ``channel``."""
         XmeyeChannelEntity.__init__(self, coordinator, channel, "camera")
         Camera.__init__(self)
-        self._attr_name = self.channel_title
+        # The camera is what its device is for, so it goes by the device's name.
+        self._attr_name = None
 
     @property
     def is_recording(self) -> bool:
