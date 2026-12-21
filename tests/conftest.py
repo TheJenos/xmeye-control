@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import pathlib
 import sys
+from typing import Any
 
 _PATH = pathlib.Path(__file__).parents[1] / "custom_components" / "xmeye"
 for _name in ("dvrip", "recording"):
@@ -50,6 +51,11 @@ class FakeDevices:
     def async_get_or_create(self, *, identifiers: set, **_: object) -> FakeDevice:
         return self.async_get_device(identifiers=identifiers) or self.add(identifiers)
 
+    def async_get_device_by_identifier(
+        self, identifier: tuple[str, str], config_entry_id: str
+    ) -> FakeDevice | None:
+        return self.async_get_device(identifiers={identifier})
+
     def async_get_device(self, *, identifiers: set) -> FakeDevice | None:
         return next((d for d in self.devices if d.identifiers & identifiers), None)
 
@@ -60,3 +66,17 @@ class FakeDevices:
         device = self.async_get(device_id)
         for key, value in changes.items():
             setattr(device, key, value)
+
+
+def fields(info: Any) -> dict[str, Any]:
+    """Return the fields set in a DeviceInfo, a dict or a dataclass by version."""
+    return info.as_dict() if hasattr(info, "as_dict") else dict(info)
+
+
+def recorder_link() -> dict[str, Any]:
+    """Return how a camera's device should point at the recorder's here."""
+    from custom_components.xmeye.entity import VIA_DEVICE_ID
+
+    if VIA_DEVICE_ID:
+        return {"via_device_id": "recorder1"}
+    return {"via_device": ("xmeye", "entry123")}

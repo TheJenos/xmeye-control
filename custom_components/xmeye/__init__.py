@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -12,6 +16,7 @@ from .const import (
     CONF_DETECTION,
     CONF_DETECTION_THRESHOLD,
     CONF_SEEN_CHANNELS,
+    CONF_SKIP_EMPTY_CHANNELS,
     DEFAULT_DESCRIPTION_INTERVAL,
     DEFAULT_DETECTION_THRESHOLD,
     DOMAIN,
@@ -19,7 +24,7 @@ from .const import (
 )
 from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
 from .detection import MotionDetection
-from .entity import channel_from_device_id
+from .entity import channel_device_id, channel_from_device_id, find_device
 from .mirage import async_get_detector
 from .playback import async_remove_leftovers
 from .services import async_register_services
@@ -51,6 +56,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> boo
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
+    # Versions before 2.4.1 kept no record of which slots have had a camera.
+    seen_known = CONF_SEEN_CHANNELS in entry.data
 
     @callback
     def remember_channels() -> None:
@@ -82,10 +89,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> boo
         name=coordinator.device_name,
         manufacturer=MANUFACTURER,
     )
+    coordinator.recorder_device_id = recorder.id
     known = {d.id for d in dr.async_entries_for_config_entry(devices, entry.entry_id)}
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     async_register_services(hass)
+    if seen_known:
+        _async_remove_unused_channels(hass, entry)
 
     if recorder.area_id:
         # A new camera starts out where the recorder is, like its entities did
@@ -100,19 +110,69 @@ async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> boo
     return True
 
 
+@callback
+def _async_remove_unused_channels(hass: HomeAssistant, entry: XmeyeConfigEntry) -> None:
+    """Remove what earlier versions made for slots that never had a camera.
+
+    Such entities are no longer set up, so they would stay unavailable for good.
+    A slot that has shown video keeps its entities, even while it is empty, and
+    nothing is removed unless the recorder answered every question about its
+    slots.
+    """
+    coordinator = entry.runtime_data
+    skip_empty = entry.options.get(CONF_SKIP_EMPTY_CHANNELS, True)
+    if (
+        not skip_empty
+        or coordinator.data is None
+        or not coordinator.client.channels_complete
+    ):
+        return
+    unused = {
+        cam["channel"]
+        for cam in coordinator.data.cameras
+        if cam["type"] == "empty"
+        and cam["channel"] not in coordinator.client.seen_channels
+    }
+    if not unused:
+        return
+    entities = er.async_get(hass)
+    prefix = f"{entry.entry_id}_"
+    for entity in er.async_entries_for_config_entry(entities, entry.entry_id):
+        key = entity.unique_id.removeprefix(prefix)
+        channel = key.rpartition("_")[2]
+        if key != entity.unique_id and channel.isdigit() and int(channel) in unused:
+            entities.async_remove(entity.entity_id)
+    devices = dr.async_get(hass)
+    for channel in unused:
+        identifier = (DOMAIN, channel_device_id(entry.entry_id, channel))
+        if device := find_device(devices, entry.entry_id, identifier):
+            devices.async_remove_device(device.id)
+
+
 async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: XmeyeConfigEntry, device: dr.DeviceEntry
 ) -> bool:
-    """Allow removing the device of a camera that is gone, not the recorder's."""
+    """Allow removing the device of a camera that is gone, not the recorder's.
+
+    The slot is forgotten too, so it is not set up again while it stays empty.
+    """
     for domain, identifier in device.identifiers:
         if domain != DOMAIN:
             continue
         channel = channel_from_device_id(entry.entry_id, identifier)
         if channel is None:
             return False
-        data = entry.runtime_data.data
-        camera = data.camera(channel) if data else {}
-        return camera.get("type", "empty") == "empty"
+        coordinator = entry.runtime_data
+        camera = coordinator.data.camera(channel) if coordinator.data else {}
+        if camera.get("type", "empty") != "empty" and camera.get("online"):
+            return False
+        seen = coordinator.client.seen_channels
+        if channel in seen:
+            seen.discard(channel)
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_SEEN_CHANNELS: sorted(seen)}
+            )
+        return True
     return True
 
 

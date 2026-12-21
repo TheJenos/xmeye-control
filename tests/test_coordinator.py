@@ -164,6 +164,7 @@ async def test_a_new_camera_is_remembered_and_adds_its_entities(
     class FakeCoordinator:
         def __init__(self, hass: Any, entry: Any) -> None:
             self.client = SimpleNamespace(seen_channels={0, 2})
+            self.data = None
 
         async def async_config_entry_first_refresh(self) -> None:
             """Pretend to poll."""
@@ -237,6 +238,7 @@ async def test_new_camera_devices_start_in_the_recorders_area(
 
         def __init__(self, hass: Any, entry: Any) -> None:
             self.client = SimpleNamespace(seen_channels=set())
+            self.data = None
 
         async def async_config_entry_first_refresh(self) -> None: ...
 
@@ -264,28 +266,45 @@ async def test_new_camera_devices_start_in_the_recorders_area(
 
 
 @pytest.mark.parametrize(
-    ("identifier", "camera_type", "removable"),
+    ("identifier", "camera", "removable"),
     [
-        ("entry123", "analog", False),
-        ("entry123_channel_1", "analog", False),
-        ("entry123_channel_1", "empty", True),
-        ("entry123_channel_9", "", True),
+        ("entry123", {"type": "analog", "online": True}, False),
+        ("entry123_channel_1", {"type": "analog", "online": True}, False),
+        ("entry123_channel_1", {"type": "ip", "online": True}, False),
+        # A camera seen before that has gone dark, IP or not.
+        ("entry123_channel_1", {"type": "analog", "online": False}, True),
+        ("entry123_channel_1", {"type": "ip", "online": False}, True),
+        ("entry123_channel_1", {"type": "empty", "online": False}, True),
+        ("entry123_channel_9", None, True),
     ],
 )
 async def test_only_a_camera_that_is_gone_can_be_removed(
-    identifier: str, camera_type: str, removable: bool
+    identifier: str, camera: dict[str, Any] | None, removable: bool
 ) -> None:
-    cameras = [{"channel": 1, "type": camera_type}] if camera_type else []
+    cameras = [{"channel": 1, **camera}] if camera else []
     data = SimpleNamespace(
         camera=lambda channel: next((c for c in cameras if c["channel"] == channel), {})
     )
+    stored: list[dict[str, Any]] = []
     entry = SimpleNamespace(
-        entry_id="entry123", runtime_data=SimpleNamespace(data=data)
+        entry_id="entry123",
+        data={"host": "x", "seen_channels": [0, 1]},
+        runtime_data=SimpleNamespace(
+            data=data, client=SimpleNamespace(seen_channels={0, 1})
+        ),
+    )
+    hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_update_entry=lambda _entry, data: stored.append(data)
+        )
     )
     device = SimpleNamespace(identifiers={("xmeye", identifier)})
     assert (
-        await xmeye.async_remove_config_entry_device(None, entry, device) is removable
+        await xmeye.async_remove_config_entry_device(hass, entry, device) is removable
     )
+    # A removed camera is forgotten, so its slot is not set up again.
+    forgotten = removable and identifier == "entry123_channel_1"
+    assert stored == ([{"host": "x", "seen_channels": [0]}] if forgotten else [])
 
 
 async def test_camera_talk_is_asked_until_the_recorder_answers() -> None:
@@ -317,3 +336,60 @@ async def test_camera_talk_is_asked_until_the_recorder_answers() -> None:
     assert coordinator._camera_talk_known
     assert coordinator.camera_talk is True
     assert reloads == ["entry123"]
+
+
+def test_entities_of_slots_that_never_had_a_camera_are_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    devices = FakeDevices()
+    leftover = devices.add({("xmeye", "entry123_channel_6")})
+    kept_device = devices.add({("xmeye", "entry123_channel_1")})
+    removed: list[str] = []
+    entries = [
+        SimpleNamespace(entity_id=f"e.{uid}", unique_id=f"entry123_{uid}")
+        for uid in (
+            "alarm_6",
+            "detected_person_6",
+            "alarm_1",
+            "recording_7",
+            "uptime",
+            "speaker",
+            "bitrate_0",
+        )
+    ]
+    entities = SimpleNamespace(async_remove=removed.append)
+    monkeypatch.setattr(xmeye.er, "async_get", lambda _: entities)
+    monkeypatch.setattr(xmeye.er, "async_entries_for_config_entry", lambda *_: entries)
+    devices.async_remove_device = lambda device_id: devices.devices.remove(
+        devices.async_get(device_id)
+    )
+    monkeypatch.setattr(xmeye.dr, "async_get", lambda _: devices)
+    cameras = [
+        {"channel": 0, "type": "analog"},
+        {"channel": 1, "type": "empty"},  # seen before: a still picture
+        {"channel": 6, "type": "empty"},
+        {"channel": 7, "type": "empty"},
+    ]
+    entry = SimpleNamespace(
+        entry_id="entry123",
+        options={},
+        runtime_data=SimpleNamespace(
+            data=SimpleNamespace(cameras=cameras),
+            client=SimpleNamespace(seen_channels={0, 1}, channels_complete=True),
+        ),
+    )
+    xmeye._async_remove_unused_channels(None, entry)
+    assert removed == ["e.alarm_6", "e.detected_person_6", "e.recording_7"]
+    assert devices.devices == [kept_device]
+    assert leftover not in devices.devices
+
+    removed.clear()
+    entry.options = {"skip_empty_channels": False}
+    xmeye._async_remove_unused_channels(None, entry)
+    assert removed == []
+
+    # Nothing goes when the recorder left a question about its slots unanswered.
+    entry.options = {}
+    entry.runtime_data.client.channels_complete = False
+    xmeye._async_remove_unused_channels(None, entry)
+    assert removed == []

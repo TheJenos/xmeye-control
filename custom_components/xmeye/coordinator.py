@@ -93,6 +93,8 @@ class XmeyeCoordinator(DataUpdateCoordinator[XmeyeData]):
     # has answered that yet.
     camera_talk: bool = False
     _camera_talk_known: bool = False
+    # The recorder's own device, which cameras are connected through.
+    recorder_device_id: str | None = None
 
     def __init__(self, hass: HomeAssistant, entry: XmeyeConfigEntry) -> None:
         """Initialise the coordinator from a config entry."""

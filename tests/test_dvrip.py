@@ -76,6 +76,7 @@ class FakeDevice:
         self.late_snapshot = False
         self.owed = b""
         # What WorkState reports per channel.
+        self.alarm_state: dict[str, Any] = {"VideoLoss": "0x00000000"}
         self.channel_state = [
             {"Bitrate": 1024, "Record": True},
             {"Bitrate": 0, "Record": False},
@@ -219,6 +220,7 @@ class FakeDevice:
                 {
                     "Ret": 100,
                     "WorkState": {
+                        "AlarmState": self.alarm_state,
                         "ChannelState": self.channel_state,
                     },
                 },
@@ -326,7 +328,7 @@ async def test_list_cameras_merges_sources(device: FakeDevice) -> None:
     assert second["username"] == ""
 
 
-async def test_an_empty_slot_marked_as_recording_is_empty(device: FakeDevice) -> None:
+async def test_a_camera_stays_until_its_video_is_lost(device: FakeDevice) -> None:
     """Only video proves there is a camera, and it may pause after that."""
     empty = {"Bitrate": 0, "Record": True}
     device.channel_state = [{"Bitrate": 900, "Record": True}, empty]
@@ -342,8 +344,34 @@ async def test_an_empty_slot_marked_as_recording_is_empty(device: FakeDevice) ->
         device.channel_state = [empty, empty]
         camera = (await client.list_cameras())[1]
         assert (camera["type"], camera["online"]) == ("analog", True)
+
+        # Not recording either, as with recording on motion only.
+        device.channel_state = [empty, {"Bitrate": 0, "Record": False}]
+        camera = (await client.list_cameras())[1]
+        assert (camera["type"], camera["online"]) == ("analog", True)
+
+        # Only lost video takes it offline.
+        device.alarm_state = {"VideoLoss": "0x00000002"}
+        camera = (await client.list_cameras())[1]
+        assert (camera["type"], camera["online"]) == ("analog", False)
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize(
+    ("value", "channels"),
+    [
+        (0, set()),
+        (5, {0, 2}),
+        ("0x00000012", {1, 4}),
+        ("junk", set()),
+        ([False, True, True], {1, 2}),
+        (None, set()),
+        (True, set()),
+    ],
+)
+def test_channel_bits(value: Any, channels: set[int]) -> None:
+    assert xmeye_dvrip._channel_bits(value) == channels
 
 
 async def test_a_late_snapshot_does_not_shift_the_replies(device: FakeDevice) -> None:
@@ -755,3 +783,65 @@ async def test_snapshot_fails_fast_when_connection_drops(device: FakeDevice) -> 
             await asyncio.wait_for(client.snapshot(0), timeout=2)
     finally:
         await client.close()
+
+
+def stub_client(
+    remote: Any, state: Any, seen: set[int] | None = None
+) -> xmeye_dvrip.DvripClient:
+    """A client whose channel reads answer, or fail, as given."""
+    client = xmeye_dvrip.DvripClient(host="127.0.0.1", username="u", password="p")
+    client.seen_channels = set(seen or ())
+
+    async def answer(value: Any) -> Any:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    async def get_config(name: str, *_: Any) -> Any:
+        return await answer(remote)
+
+    async def titles() -> list[str]:
+        return []
+
+    async def work_state() -> Any:
+        return await answer(state)
+
+    client.get_config = get_config  # type: ignore[method-assign]
+    client.channel_titles = titles  # type: ignore[method-assign]
+    client.work_state = work_state  # type: ignore[method-assign]
+    return client
+
+
+STATE = {"ChannelState": [{"Bitrate": 0, "Record": False}], "AlarmState": {}}
+
+
+@pytest.mark.parametrize(
+    ("remote", "state", "complete"),
+    [
+        ([], STATE, True),
+        # A recorder without IP cameras has no such setting: that is an answer.
+        (xmeye_dvrip.DvripError("Ret 607"), STATE, True),
+        (xmeye_dvrip.DvripConnectionError("timed out"), STATE, False),
+        ([], xmeye_dvrip.DvripConnectionError("timed out"), False),
+        ([], {"AlarmState": {}}, False),
+    ],
+)
+async def test_an_unanswered_read_leaves_the_slots_unknown(
+    remote: Any, state: Any, complete: bool
+) -> None:
+    client = stub_client(remote, state)
+    await client.list_cameras()
+    assert client.channels_complete is complete
+
+
+@pytest.mark.parametrize(
+    ("record", "kind", "online"),
+    [(True, "analog", True), (False, "empty", False)],
+)
+async def test_without_video_loss_reports_a_camera_must_keep_recording(
+    record: bool, kind: str, online: bool
+) -> None:
+    """Without a VideoLoss mask the recording flag stays the only sign of life."""
+    state = {"ChannelState": [{"Bitrate": 0, "Record": record}]}
+    camera = (await stub_client([], state, seen={0}).list_cameras())[0]
+    assert (camera["type"], camera["online"]) == (kind, online)

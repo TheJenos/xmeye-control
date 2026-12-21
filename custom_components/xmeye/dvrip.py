@@ -141,6 +141,24 @@ def sofia_hash(password: str = "") -> str:
     return "".join(chars[(digest[i] + digest[i + 1]) % 62] for i in range(0, 16, 2))
 
 
+def _channel_bits(value: Any) -> set[int]:
+    """Return the channels set in a WorkState alarm mask.
+
+    Firmwares send it as a number, a hex string such as ``"0x00000004"``, or a
+    list of flags, one per channel.
+    """
+    if isinstance(value, list):
+        return {i for i, flag in enumerate(value) if flag}
+    if isinstance(value, str):
+        try:
+            value = int(value, 0)
+        except ValueError:
+            return set()
+    if isinstance(value, bool) or not isinstance(value, int):
+        return set()
+    return {i for i in range(value.bit_length()) if value >> i & 1}
+
+
 async def safe_call(coro: Any, default: Any) -> Any:
     """Await ``coro``, falling back to ``default`` on a device error.
 
@@ -199,6 +217,9 @@ class DvripClient:
         self.device_info: dict[str, Any] = {}
         # Channels that have shown video at least once; see list_cameras().
         self.seen_channels: set[int] = set()
+        # Whether the last list_cameras() got every answer it relies on, so an
+        # empty slot in it is really empty rather than unanswered.
+        self.channels_complete = False
 
         self._seq = 0
         self._reader: asyncio.StreamReader | None = None
@@ -563,18 +584,37 @@ class DvripClient:
         firmwares mask the password on read, so expect it to be empty and fall
         back to the recorder's own credentials.
 
-        Recorders can report that they are recording a slot nothing is plugged
-        into, so that flag only counts for a channel that has shown video
-        before. The bitrate alone will not do either: it drops to 0 for minutes
-        at a time on a working camera with a still picture.
+        A channel counts as a camera once it has shown video. The bitrate alone
+        will not do: it drops to 0 for minutes at a time on a working camera
+        with a still picture, and recorders can report that they are recording
+        a slot nothing is plugged into. Such a camera only goes offline when the
+        recorder reports its video as lost. A recorder that does not report lost
+        video at all takes a camera offline when it stops recording as well.
         """
-        remote = await safe_call(self.get_config("NetWork.RemoteDevice"), [])
+        complete = True
+        try:
+            remote = await self.get_config("NetWork.RemoteDevice")
+        except DvripConnectionError:
+            complete = False  # no answer in time: nothing can be told from it
+            remote = []
+        except DvripError:
+            remote = []  # not every recorder has IP cameras
         titles = await safe_call(self.channel_titles(), [])
-        state = await safe_call(self.work_state(), {})
+        try:
+            state = await self.work_state()
+        except DvripError:
+            complete = False
+            state = {}
 
         remotes = remote if isinstance(remote, list) else []
         names = titles if isinstance(titles, list) else []
         states = state.get("ChannelState", []) if isinstance(state, dict) else []
+        alarms = state.get("AlarmState") if isinstance(state, dict) else None
+        reports_loss = isinstance(alarms, dict) and "VideoLoss" in alarms
+        lost = _channel_bits(alarms.get("VideoLoss") if reports_loss else 0)
+        self.channels_complete = complete and isinstance(
+            state.get("ChannelState"), list
+        )
 
         count = self.channel_count or max(len(names), len(remotes), len(states), 0)
 
@@ -599,7 +639,9 @@ class DvripClient:
 
             if configured:
                 kind = "ip"
-            elif bitrate > 0 or (recording and index in self.seen_channels):
+            elif bitrate > 0 or (
+                index in self.seen_channels and (reports_loss or recording)
+            ):
                 kind = "analog"
             else:
                 kind = "empty"
@@ -611,7 +653,9 @@ class DvripClient:
                     "type": kind,
                     "enabled": enabled,
                     "configured": configured,
-                    "online": bitrate > 0 if kind == "ip" else kind == "analog",
+                    "online": bitrate > 0
+                    if kind == "ip"
+                    else kind == "analog" and index not in lost,
                     "recording": recording,
                     "bitrate": bitrate,
                     "ip": raw_ip if configured else None,

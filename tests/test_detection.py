@@ -327,6 +327,7 @@ class FakeCoordinator:
 
     host = "192.168.1.2"
     device_name = "NVR"
+    recorder_device_id = "recorder1"
     last_update_success = True
     detection: MotionDetection | None = None
     handle_alarm = XmeyeCoordinator._handle_alarm_event

@@ -41,6 +41,7 @@ class FakeData:
 class FakeCoordinator:
     host = "192.168.1.2"
     device_name = "NVR"
+    recorder_device_id = "recorder1"
 
     def __init__(self, *, last_update_success: bool = True) -> None:
         self.config_entry = FakeEntry()

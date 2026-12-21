@@ -30,7 +30,7 @@ from .const import (
 )
 from .coordinator import XmeyeCoordinator
 from .dvrip import DvripError
-from .entity import channel_device_id, channel_from_device_id
+from .entity import channel_device_id, channel_from_device_id, find_device
 
 ATTR_DEVICE_ID = "device_id"
 ATTR_TITLE = "title"
@@ -139,9 +139,8 @@ def async_register_services(hass: HomeAssistant) -> None:
         await _run(coordinator, lambda c: c.set_channel_title(channel, title))
         devices = dr.async_get(hass)
         entry_id = coordinator.config_entry.entry_id
-        if device := devices.async_get_device(
-            identifiers={(DOMAIN, channel_device_id(entry_id, channel))}
-        ):
+        identifier = (DOMAIN, channel_device_id(entry_id, channel))
+        if device := find_device(devices, entry_id, identifier):
             # A name the user gave the device in Home Assistant still wins.
             devices.async_update_device(device.id, name=title)
         await coordinator.async_request_refresh()

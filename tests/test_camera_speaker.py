@@ -24,6 +24,8 @@ from custom_components.xmeye.media_player import (
 )
 from homeassistant.exceptions import HomeAssistantError
 
+from .conftest import fields, recorder_link
+
 IP_CAMERA = {
     "channel": 0,
     "title": "Driveway",
@@ -69,6 +71,7 @@ class FakeData:
 class FakeCoordinator:
     host = "192.168.1.2"
     device_name = "NVR"
+    recorder_device_id = "recorder1"
 
     def __init__(self, cameras: list[dict[str, Any]]) -> None:
         self.config_entry = FakeEntry()
@@ -289,10 +292,10 @@ async def test_which_cameras_get_a_speaker(
 
 
 def test_camera_speaker_is_on_the_camera_device() -> None:
-    info = make_speaker(1).device_info
+    info = fields(make_speaker(1).device_info)
     assert info["identifiers"] == {("xmeye", "entry123_channel_1")}
     assert info["name"] == "Garage"
-    assert info["via_device"] == ("xmeye", "entry123")
+    assert {k: info[k] for k in recorder_link()} == recorder_link()
 
 
 async def test_stopping_before_the_sound_starts_plays_nothing() -> None:

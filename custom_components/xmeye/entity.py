@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -9,6 +10,39 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import XmeyeCoordinator
+
+
+def _takes_via_device_id() -> bool:
+    """Whether this Home Assistant names a device's hub by device id.
+
+    Newer versions want ``via_device_id`` and refuse to add some entities that
+    give ``via_device``; older ones only know ``via_device``.
+    """
+    if dataclasses.is_dataclass(DeviceInfo):
+        return any(f.name == "via_device_id" for f in dataclasses.fields(DeviceInfo))
+    return "via_device_id" in getattr(DeviceInfo, "__annotations__", {})
+
+
+VIA_DEVICE_ID = _takes_via_device_id()
+
+
+def via_recorder(coordinator: XmeyeCoordinator) -> dict[str, Any]:
+    """Return the device info that connects a camera through its recorder."""
+    if VIA_DEVICE_ID:
+        device_id = coordinator.recorder_device_id
+        return {"via_device_id": device_id} if device_id else {}
+    return {"via_device": (DOMAIN, coordinator.config_entry.entry_id)}
+
+
+def find_device(devices: Any, entry_id: str, identifier: tuple[str, str]) -> Any:
+    """Return this entry's device with ``identifier``, if there is one.
+
+    Newer Home Assistant versions deprecate looking a device up without naming
+    its config entry, so use their lookup where there is one.
+    """
+    if lookup := getattr(devices, "async_get_device_by_identifier", None):
+        return lookup(identifier, entry_id)
+    return devices.async_get_device(identifiers={identifier})
 
 
 class XmeyeEntity(CoordinatorEntity[XmeyeCoordinator]):
@@ -71,7 +105,7 @@ class XmeyeChannelEntity(XmeyeEntity):
             name=self.channel_title,
             manufacturer=MANUFACTURER,
             model="Camera",
-            via_device=(DOMAIN, entry_id),
+            **via_recorder(coordinator),
         )
 
     @property
