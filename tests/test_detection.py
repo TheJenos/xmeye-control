@@ -558,3 +558,280 @@ async def test_motion_without_detection_takes_no_snapshots(watch: Any) -> None:
     coordinator.alarm("Start")
     assert coordinator.client.snapshots == 0
     assert coordinator.data.motion[0]["active"] is True
+
+
+@pytest.fixture
+def timed(
+    watch: Any, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., FakeCoordinator]:
+    """Build a coordinator that is checked on a short timer as well."""
+    monkeypatch.setattr(detection, "MIN_WATCH_INTERVAL", 0)
+    monkeypatch.setattr(detection, "MIN_PAUSE", 0.01)
+    monkeypatch.setattr(detection, "HOLD_SECONDS", 0.05)
+
+    def build(*answers: dict[str, float], interval: float = 0.01) -> FakeCoordinator:
+        coordinator = watch(*answers)
+        coordinator.detection._watch_interval = interval
+        return coordinator
+
+    return build
+
+
+async def wait_until(check: Callable[[], bool]) -> None:
+    """Wait for a condition, failing after a few seconds."""
+    async with asyncio.timeout(5):
+        while not check():
+            await asyncio.sleep(0.005)
+
+
+async def test_timed_checks_need_no_motion(timed: Any) -> None:
+    """Many recorders never report motion, so Mirage looks on its own."""
+    coordinator = timed({"tree": 0.9}, {"person": 0.7, "car": 0.35})
+    sensors = [
+        binary_sensor.XmeyeDetectionSensor(coordinator, coordinator.detection, 0, label)
+        for label in ("person", "vehicle")
+    ]
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await wait_until(lambda: sensors[0].is_on)
+    # The car was below the cutoff of 0.4.
+    assert not sensors[1].is_on
+    assert sensors[0].extra_state_attributes["confidence"] == 0.7
+    assert coordinator.detection.description(0).text == "Person."
+    assert not coordinator.data.motion
+    task.cancel()
+    coordinator.detection.async_shutdown()
+
+
+async def test_a_timed_check_that_sees_nothing_leaves_the_description(
+    timed: Any,
+) -> None:
+    """Descriptions keep their own interval; an empty look does not replace one."""
+    coordinator = timed({"tree": 0.9})
+    await coordinator.detection.async_describe(0)
+    described = coordinator.detection.description(0)
+    coordinator.detection._detector.answers = [{"chair": 0.9}]
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await wait_until(lambda: coordinator.client.snapshots >= 3)
+    assert coordinator.detection.description(0) is described
+    task.cancel()
+
+
+async def test_someone_who_stays_keeps_the_sensor_on(
+    timed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between two looks the sensor holds on, though the gap exceeds HOLD_SECONDS."""
+    monkeypatch.setattr(detection, "HOLD_SECONDS", 0.01)
+    coordinator = timed(*[{"person": 0.6}] * 8, interval=0.06)
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await wait_until(lambda: coordinator.detection.confidence(0, "person") is not None)
+    changes: list[bool] = []
+    coordinator.async_update_listeners = lambda: changes.append(
+        coordinator.detection.confidence(0, "person") is not None
+    )
+    await wait_until(lambda: coordinator.client.snapshots >= 6)
+    assert changes
+    assert all(changes)
+    # Once a look no longer sees anyone, the sensor turns off soon after.
+    await wait_until(lambda: coordinator.detection.confidence(0, "person") is None)
+    assert coordinator.client.snapshots == 9
+    task.cancel()
+
+
+async def test_a_look_that_sees_nobody_ends_a_long_hold(
+    timed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """However long a sighting was held for, an empty look ends it soon after."""
+    coordinator = timed()
+    coordinator.detection._record(0, {"person": 0.6, "vehicle": 0.5}, 60)
+    coordinator.detection._detector.answers = [{"car": 0.7}]
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await wait_until(lambda: coordinator.detection.confidence(0, "person") is None)
+    assert coordinator.detection.confidence(0, "vehicle") == 0.7
+    task.cancel()
+    coordinator.detection.async_shutdown()
+
+
+async def test_an_empty_look_does_not_cut_short_a_motion_check(
+    timed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(detection, "HOLD_SECONDS", 0.3)
+    coordinator = timed()
+    coordinator.detection._record(0, {"person": 0.6})
+    coordinator.detection._release(0, ["person"])
+    await asyncio.sleep(0.15)
+    assert coordinator.detection.confidence(0, "person") == 0.6
+    coordinator.detection.async_shutdown()
+
+
+async def test_a_skipped_look_keeps_the_sensor_on(
+    timed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A motion check or a failed snapshot can skip one look without a gap."""
+    monkeypatch.setattr(detection, "HOLD_SECONDS", 0.01)
+    coordinator = timed(*[{"person": 0.6}] * 2, interval=0.06)
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await wait_until(lambda: coordinator.client.snapshots >= 2)
+    coordinator.client.fail = True
+    snapshots = coordinator.client.snapshots
+    await wait_until(lambda: coordinator.client.snapshots > snapshots)
+    assert coordinator.detection.confidence(0, "person") == 0.6
+    # Without any look at all, it runs out.
+    await wait_until(lambda: coordinator.detection.confidence(0, "person") is None)
+    task.cancel()
+
+
+async def test_timed_checks_skip_offline_cameras(timed: Any) -> None:
+    coordinator = timed()
+    coordinator.data.cameras[0] = {**CAMERA, "online": False}
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await asyncio.sleep(0.1)
+    assert coordinator.client.snapshots == 0
+    task.cancel()
+
+
+async def test_timed_checks_leave_a_motion_check_alone(timed: Any) -> None:
+    coordinator = timed()
+    busy = asyncio.Event()
+    coordinator.detection._tasks[0] = asyncio.create_task(busy.wait())
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await asyncio.sleep(0.1)
+    assert coordinator.client.snapshots == 0
+    busy.set()
+    await wait_until(lambda: coordinator.client.snapshots > 0)
+    task.cancel()
+
+
+async def test_timed_checks_report_a_failing_camera_once(
+    timed: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    coordinator = timed({"person": 0.6})
+    coordinator.client.fail = True
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await wait_until(lambda: coordinator.client.snapshots >= 3)
+    message = "could not check channel 1 for people and vehicles: timed out"
+    assert caplog.text.count(message) == 1
+    coordinator.client.fail = False
+    await wait_until(lambda: coordinator.detection.confidence(0, "person") is not None)
+    task.cancel()
+    coordinator.detection.async_shutdown()
+
+
+async def test_timed_checks_wait_for_mirage(timed: Any) -> None:
+    """While Mirage cannot start, no snapshots are taken for nothing."""
+    coordinator = timed()
+    coordinator.detection._detector.fail = True
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await asyncio.sleep(0.1)
+    assert coordinator.client.snapshots == 0
+    task.cancel()
+
+
+async def test_timed_checks_can_be_switched_off(timed: Any) -> None:
+    coordinator = timed(interval=0)
+    async with asyncio.timeout(1):
+        await coordinator.detection.async_watch()
+    assert coordinator.client.snapshots == 0
+
+
+async def test_a_motion_check_does_not_shorten_a_timed_hold(
+    timed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = timed({"person": 0.6})
+    coordinator.detection._record(0, {"person": 0.8}, 0.3)
+    coordinator.alarm("Start")
+    coordinator.alarm("Stop")
+    await coordinator.settle()
+    # The motion check saw the person too, with its own score.
+    assert coordinator.detection.confidence(0, "person") == 0.6
+    # Past the motion check's own hold, but within the timed one.
+    await asyncio.sleep(0.15)
+    assert coordinator.detection.confidence(0, "person") == 0.6
+    await asyncio.sleep(0.3)
+    assert coordinator.detection.confidence(0, "person") is None
+
+
+@pytest.mark.parametrize(("interval", "expected"), [(None, 60), (0, 0), (15, 15)])
+async def test_the_timed_check_option_reaches_detection(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    interval: int | None,
+    expected: int,
+) -> None:
+    from custom_components import xmeye
+
+    coordinator = FakeCoordinator()
+    entry = coordinator.config_entry
+    entry.runtime_data = coordinator
+    entry.async_on_unload = lambda _cancel: None
+    if interval is not None:
+        entry.options["detection_interval"] = interval
+    monkeypatch.setattr(xmeye, "async_get_detector", lambda _hass: FakeDetector())
+    xmeye._async_setup_detection(hass, entry)
+    assert coordinator.detection._watch_interval == expected
+    names = sorted(task.get_name() for task in entry.tasks)
+    assert names == ["xmeye descriptions", "xmeye person and vehicle checks"]
+    for task in entry.tasks:
+        task.cancel()
+
+
+class SlowDetector:
+    """Takes a while per picture, and sees a person on the given channels."""
+
+    def __init__(self, delay: float, people: set[int]) -> None:
+        self.delay = delay
+        self.people = people
+
+    async def async_prepare(self) -> None:
+        pass
+
+    async def async_analyse(self, image: bytes) -> Analysis:
+        await asyncio.sleep(self.delay)
+        return seen(person=0.6) if int(image.decode()) in self.people else seen()
+
+
+async def test_a_slow_first_round_does_not_flicker(
+    timed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A round can take far longer than the interval, the first one above all."""
+    monkeypatch.setattr(detection, "HOLD_SECONDS", 0.05)
+    coordinator = timed(interval=0.02)
+    coordinator.data.cameras[:] = [{**CAMERA, "channel": n} for n in range(6)]
+
+    async def snapshot(channel: int) -> bytes:
+        coordinator.client.snapshots += 1
+        return str(channel).encode()
+
+    coordinator.async_snapshot = snapshot
+    coordinator.detection._detector = SlowDetector(0.04, {0})
+    states: list[bool] = []
+    coordinator.async_update_listeners = lambda: states.append(
+        coordinator.detection.confidence(0, "person") is not None
+    )
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await wait_until(lambda: coordinator.client.snapshots >= 20)
+    task.cancel()
+    coordinator.detection.async_shutdown()
+    # Once on, it never went off: the description comes just before the sighting.
+    assert True in states
+    assert all(states[states.index(True) :])
+
+
+async def test_an_outage_does_not_stretch_a_later_hold(
+    timed: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sighting after a camera failed for a while is held as long as usual."""
+    monkeypatch.setattr(detection, "HOLD_SECONDS", 0.05)
+    coordinator = timed(interval=0.02)
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(coordinator.detection.async_watch())
+    await asyncio.sleep(0.15)
+    coordinator.client.fail = True
+    await asyncio.sleep(1.0)
+    coordinator.detection._detector.answers = [{"person": 0.6}]
+    coordinator.client.fail = False
+    await wait_until(lambda: coordinator.detection.confidence(0, "person") is not None)
+    coordinator.client.fail = True
+    seen_at = loop.time()
+    await wait_until(lambda: coordinator.detection.confidence(0, "person") is None)
+    task.cancel()
+    assert loop.time() - seen_at < 0.4

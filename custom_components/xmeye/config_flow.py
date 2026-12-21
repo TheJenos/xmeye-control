@@ -30,6 +30,7 @@ from .const import (
     CONF_CAMERA_SPEAKERS,
     CONF_DESCRIPTION_INTERVAL,
     CONF_DETECTION,
+    CONF_DETECTION_INTERVAL,
     CONF_DETECTION_THRESHOLD,
     CONF_PTZ_PRESET_COUNT,
     CONF_RTSP_PORT,
@@ -39,6 +40,7 @@ from .const import (
     CONF_TALK_CHANNEL,
     DEFAULT_CAMERA_SPEAKERS,
     DEFAULT_DESCRIPTION_INTERVAL,
+    DEFAULT_DETECTION_INTERVAL,
     DEFAULT_DETECTION_THRESHOLD,
     DEFAULT_PORT,
     DEFAULT_PTZ_PRESET_COUNT,
@@ -244,6 +246,16 @@ class XmeyeOptionsFlow(OptionsFlow):
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(
                         min=0, max=60, unit_of_measurement="min", mode="box"
+                    )
+                ),
+                vol.Optional(
+                    CONF_DETECTION_INTERVAL,
+                    default=options.get(
+                        CONF_DETECTION_INTERVAL, DEFAULT_DETECTION_INTERVAL
+                    ),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0, max=3600, unit_of_measurement="s", mode="box"
                     )
                 ),
                 vol.Optional(

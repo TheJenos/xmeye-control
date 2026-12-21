@@ -14,10 +14,12 @@ from homeassistant.helpers.typing import ConfigType
 from .const import (
     CONF_DESCRIPTION_INTERVAL,
     CONF_DETECTION,
+    CONF_DETECTION_INTERVAL,
     CONF_DETECTION_THRESHOLD,
     CONF_SEEN_CHANNELS,
     CONF_SKIP_EMPTY_CHANNELS,
     DEFAULT_DESCRIPTION_INTERVAL,
+    DEFAULT_DETECTION_INTERVAL,
     DEFAULT_DETECTION_THRESHOLD,
     DOMAIN,
     MANUFACTURER,
@@ -177,19 +179,23 @@ async def async_remove_config_entry_device(
 
 
 def _async_setup_detection(hass: HomeAssistant, entry: XmeyeConfigEntry) -> None:
-    """Check snapshots for people and vehicles when motion is reported."""
+    """Check snapshots for people and vehicles, on motion and on a timer."""
     detection = MotionDetection(
         hass,
         entry.runtime_data,
         async_get_detector(hass),
         entry.options.get(CONF_DETECTION_THRESHOLD, DEFAULT_DETECTION_THRESHOLD),
         entry.options.get(CONF_DESCRIPTION_INTERVAL, DEFAULT_DESCRIPTION_INTERVAL),
+        entry.options.get(CONF_DETECTION_INTERVAL, DEFAULT_DETECTION_INTERVAL),
     )
     entry.runtime_data.detection = detection
     entry.async_on_unload(detection.async_shutdown)
     # The first start installs and downloads Mirage; setup must not wait for it.
     entry.async_create_background_task(
         hass, detection.async_run(), "xmeye descriptions"
+    )
+    entry.async_create_background_task(
+        hass, detection.async_watch(), "xmeye person and vehicle checks"
     )
 
 

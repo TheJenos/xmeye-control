@@ -114,7 +114,9 @@ class XmeyeMotionSensor(XmeyeChannelEntity, BinarySensorEntity):
 
 
 class XmeyeDetectionSensor(XmeyeChannelEntity, BinarySensorEntity):
-    """On for a while after Mirage saw a person or vehicle on this channel.
+    """On while Mirage keeps seeing a person or vehicle on this channel.
+
+    It looks on motion and, unless switched off, on a timer.
 
     Off only means that nothing was recognised. The alarm sensor remains the
     one that reports motion, so a miss here never hides an alarm.

@@ -22,6 +22,7 @@ CONF_PTZ_PRESET_COUNT: Final = "ptz_preset_count"
 CONF_DETECTION: Final = "detection"
 CONF_DETECTION_THRESHOLD: Final = "detection_threshold"
 CONF_DESCRIPTION_INTERVAL: Final = "description_interval"
+CONF_DETECTION_INTERVAL: Final = "detection_interval"
 # Not an option: the channels that have ever shown video, kept in the entry data.
 CONF_SEEN_CHANNELS: Final = "seen_channels"
 
@@ -36,7 +37,7 @@ DEFAULT_CAMERA_SPEAKERS: Final = CAMERA_SPEAKERS_IP
 # disables the selector, for recorders with no PTZ camera attached.
 DEFAULT_PTZ_PRESET_COUNT: Final = 8
 
-# What Mirage is asked to tell apart when the recorder reports motion.
+# What Mirage is asked to tell apart.
 DETECT_PERSON: Final = "person"
 DETECT_VEHICLE: Final = "vehicle"
 DETECT_LABELS: Final = (DETECT_PERSON, DETECT_VEHICLE)
@@ -47,6 +48,10 @@ DEFAULT_DETECTION_THRESHOLD: Final = 0.4
 
 # Minutes between descriptions of a camera without motion; 0 switches them off.
 DEFAULT_DESCRIPTION_INTERVAL: Final = 5
+
+# Seconds between checks of each camera for people and vehicles, motion or not;
+# 0 checks only when the recorder reports motion. Many recorders never do.
+DEFAULT_DETECTION_INTERVAL: Final = 60
 
 # How audio reaches one specific camera.
 #   direct  — open a session to the camera's own IP and use its speaker

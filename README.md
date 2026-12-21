@@ -77,6 +77,7 @@ number to identify the device.
 | Speakers for individual cameras | Cameras the recorder can talk to | Also *every channel in use*, or *none* |
 | Hide unused channels | on | Skip channels with no camera attached |
 | Describe cameras and detect people and vehicles | off | Experimental, see [below](#descriptions-and-detection-experimental) |
+| Look for people and vehicles every | 60 s | At least 10 s; 0 = only when the recorder reports motion |
 | Detection cutoff | 0.4 | How certain a detection must be, 0.3 to 0.9 |
 
 The default RTSP template is Xiongmai's stock path:
@@ -172,10 +173,11 @@ Commands: `DirectionUp` / `Down` / `Left` / `Right` (plus the four diagonals),
 ## Descriptions and detection (experimental)
 
 Switch on **Describe cameras and detect people and vehicles** in the options and
-each camera gets a *person*, a *vehicle* and a *description* sensor. When the
-recorder reports motion, up to three snapshots are checked by
+each camera gets a *person*, a *vehicle* and a *description* sensor. Every minute,
+a snapshot of each camera is checked by
 [Mirage](https://cactuscompute.com/blog/mirage), a small vision model that runs on
-your Home Assistant machine. Pictures are not uploaded.
+your Home Assistant machine. When the recorder reports motion, up to three more
+snapshots are checked straight away. Pictures are not uploaded.
 
 ```yaml
 triggers:
@@ -188,15 +190,24 @@ actions:
       message: "Driveway: {{ states('sensor.driveway_description') }}"
 ```
 
-The person and vehicle sensors stay on for 30 seconds after the last detection.
-Their `confidence` attribute helps you choose a cutoff.
+The person and vehicle sensors stay on while Mirage keeps seeing someone, and
+turn off about 30 seconds after a check that no longer does. So a parked car
+keeps the *vehicle* sensor on. Their `confidence` attribute helps you choose a
+cutoff.
+
+Change how often cameras are checked with **Look for people and vehicles every**.
+Each check keeps a small computer busy for a few seconds per camera, one camera at
+a time, so with many cameras a round can take longer than the setting. Set it to
+0 to check only when the recorder reports motion; many recorders never do, and
+then the sensors never turn on.
 
 ### Descriptions
 
 A description reads like *Person in white shirt, white car, tree. Street, night.*
-It is made from a snapshot when Home Assistant starts, after each motion event and
-every five minutes; change that with **Describe every** in the options. The
-`captured` attribute says when. To refresh one yourself:
+It is made from a snapshot when Home Assistant starts, after each motion event,
+whenever a person or vehicle is seen, and every five minutes; change that with
+**Describe every** in the options. The `captured` attribute says when. To refresh
+one yourself:
 
 ```yaml
 action: xmeye.describe
@@ -228,8 +239,6 @@ part of the test.
 
 ### What it needs
 
-- A recorder that pushes alarms. If the *alarm* sensor never turns on, the person
-  and vehicle sensors will not either; `xmeye.describe` still works.
 - Home Assistant 2025.5 or newer, on 64-bit Intel/AMD or ARM.
 - About 23 MB of downloads plus a few Python packages, fetched the first time you
   switch it on, and about 175 MB of memory while it is active.

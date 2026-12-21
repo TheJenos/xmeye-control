@@ -49,6 +49,7 @@
           "ptz_preset_count": "PTZ presets per camera",
           "detection": "Describe cameras and detect people and vehicles (experimental)",
           "description_interval": "Describe every",
+          "detection_interval": "Look for people and vehicles every",
           "detection_threshold": "Detection cutoff"
         },
         "data_description": {
@@ -57,8 +58,9 @@
           "camera_speakers": "Creates a speaker for each camera, so text-to-speech can reach one camera instead of the whole recorder. Only cameras with a speaker of their own make a sound.",
           "skip_empty_channels": "Do not create entities for channels that have never shown video. They are added by themselves once a camera is plugged in.",
           "ptz_preset_count": "How many numbered presets to offer per camera in the preset selector. Set to 0 to remove the selector, e.g. for recorders with no PTZ camera.",
-          "detection": "When the recorder reports motion, checks snapshots on this computer for people and vehicles, and describes what each camera shows. Switching it on downloads about 23 MB, plus the Python packages it needs, and uses about 175 MB of memory while active. Do not rely on it as a security alarm.",
+          "detection": "Checks snapshots on this computer for people and vehicles, and describes what each camera shows. Switching it on downloads about 23 MB, plus the Python packages it needs, and uses about 175 MB of memory while active. Do not rely on it as a security alarm.",
           "description_interval": "How often to describe each camera when nothing is reported. 0 describes cameras only at startup and on motion. Each description keeps a small computer busy for several seconds.",
+          "detection_interval": "How often to check each camera for people and vehicles, whether or not the recorder reports motion. 0 checks only when it does, which many recorders never do; otherwise at least every 10 seconds. Each check keeps a small computer busy for several seconds per camera.",
           "detection_threshold": "How certain a detection must be. Raise it if you get false detections, lower it if people or vehicles are missed."
         }
       }

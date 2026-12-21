@@ -15,6 +15,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .analysis import Analysis
+from .const import DETECT_LABELS
 from .dvrip import DvripError
 from .mirage import DetectorError, MirageDetector
 
@@ -33,6 +34,14 @@ SNAPSHOT_TIMEOUT = 30
 # Analysis can finish after the motion has, so a detection is held for a while
 # rather than tied to the alarm.
 HOLD_SECONDS = 30
+# Timed checks: the shortest time between two looks at the same camera, and the
+# shortest pause between rounds, so a round that fails at once does not spin.
+MIN_WATCH_INTERVAL = 10
+MIN_PAUSE = 1
+# A timed sighting lasts until a later look no longer sees it. Should no look
+# come at all (Mirage stopped, the camera went offline), it runs out after this
+# many rounds, which allows for one look that is skipped or fails.
+STALE_LOOKS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,22 +62,29 @@ class MotionDetection:
         detector: MirageDetector,
         threshold: float,
         interval: float = 0,
+        watch_interval: float = 0,
     ) -> None:
         """Initialise with nothing detected.
 
         ``interval`` is the number of minutes between descriptions without
         motion, or 0 to describe every channel only at the start.
+        ``watch_interval`` is the number of seconds between timed checks of each
+        channel for people and vehicles, or 0 to check only on motion.
         """
         self._hass = hass
         self._coordinator = coordinator
         self._detector = detector
         self._threshold = threshold
         self._interval = interval
+        self._watch_interval = watch_interval
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._scores: dict[tuple[int, str], float] = {}
         self._timers: dict[tuple[int, str], Callable[[], None]] = {}
+        # When each held detection runs out, in event loop time.
+        self._until: dict[tuple[int, str], float] = {}
         self._descriptions: dict[int, Description] = {}
         self._failing: set[int] = set()
+        self._watch_failing: set[int] = set()
 
     def confidence(self, channel: int, label: str) -> float | None:
         """Return the score of a current detection, or None without one."""
@@ -90,6 +106,80 @@ class MotionDetection:
             if not self._interval:
                 return
             await asyncio.sleep(self._interval * 60)
+
+    async def async_watch(self) -> None:
+        """Check every camera for people and vehicles, whether or not it moved.
+
+        For recorders that never report motion. A sighting holds its sensor on
+        until a later look at that camera no longer sees it, and for
+        HOLD_SECONDS after that, so the sensors stay on while someone stays.
+        Runs until cancelled; does nothing when timed checks are off.
+        """
+        if not self._watch_interval:
+            return
+        interval = max(self._watch_interval, MIN_WATCH_INTERVAL)
+        loop = self._hass.loop
+        # From the start of one round to the start of the next, once known. Not
+        # counting a round that could not start, nor Mirage starting.
+        period = 0.0
+        previous: float | None = None
+        while True:
+            started = loop.time()
+            try:
+                await self._detector.async_prepare()
+            except DetectorError:
+                previous = None  # already logged, and not retried at once
+            else:
+                begun = loop.time()
+                if previous is not None:
+                    period = begun - previous
+                previous = begun
+                await self._async_watch_round(max(interval, period), begun)
+            # A round can take longer than the interval on a slow machine.
+            await asyncio.sleep(max(interval - (loop.time() - started), MIN_PAUSE))
+
+    async def _async_watch_round(self, wait: float, begun: float) -> None:
+        """Check each camera with video once, unless motion is being checked.
+
+        ``wait`` is the usual time between two rounds. The round under way can
+        take longer, such as the first one, or one that shares Mirage with the
+        descriptions, so it is projected from the looks done so far as well.
+        """
+        cameras = [c for c in self._coordinator.data.cameras if c.get("online")]
+        for done, camera in enumerate(cameras, start=1):
+            channel = camera["channel"]
+            task = self._tasks.get(channel)
+            if task is not None and not task.done():
+                continue
+            try:
+                analysis = await self._async_look(channel)
+            except (DetectorError, DvripError, TimeoutError) as err:
+                # Reported once, not again every round.
+                failing = channel in self._watch_failing
+                (_LOGGER.debug if failing else _LOGGER.warning)(
+                    "%s: could not check channel %s for people and vehicles: %s",
+                    self._coordinator.host,
+                    channel + 1,
+                    err or type(err).__name__,
+                )
+                self._watch_failing.add(channel)
+                continue
+            self._watch_failing.discard(channel)
+            scores = self._certain(analysis)
+            if scores:
+                self._set_description(channel, analysis)
+                projected = (self._hass.loop.time() - begun) / done * len(cameras)
+                rounds = max(wait, projected)
+                self._record(channel, scores, HOLD_SECONDS + STALE_LOOKS * rounds)
+            self._release(channel, [x for x in DETECT_LABELS if x not in scores])
+
+    def _certain(self, analysis: Analysis) -> dict[str, float]:
+        """Return the labels seen at least as surely as the cutoff."""
+        return {
+            label: score
+            for label, score in analysis.scores.items()
+            if score >= self._threshold
+        }
 
     async def _async_describe_all(self) -> None:
         """Describe each channel that has video and is not being checked."""
@@ -138,6 +228,7 @@ class MotionDetection:
         for cancel in self._timers.values():
             cancel()
         self._timers.clear()
+        self._until.clear()
         self._scores.clear()
 
     async def _async_look(self, channel: int) -> Analysis:
@@ -164,11 +255,7 @@ class MotionDetection:
                     err or type(err).__name__,
                 )
                 return
-            scores = {
-                label: score
-                for label, score in analysis.scores.items()
-                if score >= self._threshold
-            }
+            scores = self._certain(analysis)
             # Once someone has been seen, an emptier picture later in the same
             # motion must not replace the description of them.
             if scores or not recognised:
@@ -188,19 +275,45 @@ class MotionDetection:
         return description
 
     @callback
-    def _record(self, channel: int, scores: dict[str, float]) -> None:
-        """Turn on the sensors for what was seen and hold them for a while."""
+    def _record(
+        self, channel: int, scores: dict[str, float], hold: float | None = None
+    ) -> None:
+        """Turn on the sensors for what was seen and hold them for a while.
+
+        A hold is only ever extended: a motion check must not cut short the
+        longer hold of a timed check.
+        """
+        hold = HOLD_SECONDS if hold is None else hold
         for label, score in scores.items():
             key = (channel, label)
-            if cancel := self._timers.pop(key, None):
-                cancel()
             self._scores[key] = score
-
-            @callback
-            def expire(_now: object, key: tuple[int, str] = key) -> None:
-                self._timers.pop(key, None)
-                self._scores.pop(key, None)
-                self._coordinator.async_update_listeners()
-
-            self._timers[key] = async_call_later(self._hass, HOLD_SECONDS, expire)
+            if self._until.get(key, 0.0) < self._hass.loop.time() + hold:
+                self._hold(key, hold)
         self._coordinator.async_update_listeners()
+
+    @callback
+    def _release(self, channel: int, labels: list[str]) -> None:
+        """Let go of what a timed look no longer saw, after HOLD_SECONDS.
+
+        Never sooner: whatever a motion check saw is held that long anyway.
+        """
+        for label in labels:
+            key = (channel, label)
+            if self._until.get(key, 0.0) > self._hass.loop.time() + HOLD_SECONDS:
+                self._hold(key, HOLD_SECONDS)
+
+    @callback
+    def _hold(self, key: tuple[int, str], seconds: float) -> None:
+        """Keep a detection for this many seconds from now, and then forget it."""
+        if cancel := self._timers.pop(key, None):
+            cancel()
+        self._until[key] = self._hass.loop.time() + seconds
+
+        @callback
+        def expire(_now: object) -> None:
+            self._timers.pop(key, None)
+            self._until.pop(key, None)
+            self._scores.pop(key, None)
+            self._coordinator.async_update_listeners()
+
+        self._timers[key] = async_call_later(self._hass, seconds, expire)
