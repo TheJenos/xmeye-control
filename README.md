@@ -28,7 +28,8 @@ The headline feature: **your DVR becomes a Home Assistant speaker.** Point
 Each camera is a device of its own, connected through the recorder, with its
 camera, sensors and speaker on it.
 
-Plus the recordings on the device's disk in the media browser, and services for
+Plus [a page in the sidebar](#the-xmeye-page) with live video and a timeline of
+the recordings, the same recordings in the media browser, and services for
 PTZ, renaming channels, setting the device clock and searching recordings.
 
 ## Installation
@@ -271,10 +272,31 @@ data:
 response_variable: found
 ```
 
+## The XMEye page
+
+The integration adds **XMEye** to the sidebar; there is nothing to set up. It
+starts with a picture of every camera, refreshed about every ten seconds, with
+what it shows if [descriptions and detection](#descriptions-and-detection-experimental)
+are on. Pick a camera to watch it live, with its day below on a timeline:
+
+- **Grey** is recorded. Click anywhere to play from there; the video starts right
+  at that time instead of loading everything before it. Playing goes on into the
+  next recording by itself.
+- **Orange, blue and red** marks are people, vehicles and alarms, from the history
+  of the sensors. The list next to the video has the same to click on. Home
+  Assistant keeps ten days of history unless you changed that.
+- Drag the timeline to move it. Zoom with the buttons, two fingers, or the mouse
+  wheel while holding <kbd>Ctrl</kbd>. The arrow keys move 30 seconds.
+- Switching to another camera stays at the same time.
+
+To take it out of the sidebar, use **Edit sidebar** in your Home Assistant profile.
+It shows only cameras that a user is allowed to see.
+
 ## Watching recordings
 
-Open **Media → XMEye**, then pick the recorder, a camera, a day and a time.
-Recordings are offered in pieces of five minutes, for the last 14 days.
+The [XMEye page](#the-xmeye-page) is the quickest way. For playing a recording on
+a TV or another media player, open **Media → XMEye**, then pick the recorder, a
+camera, a day and a time. Recordings are offered in pieces of five minutes, for the last 14 days.
 
 A recording starts playing while it is still being fetched from the recorder.
 Skipping ahead works too, but has to wait until the recorder has sent that part.

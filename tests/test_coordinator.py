@@ -59,12 +59,17 @@ async def test_setup_and_unload_take_care_of_recordings(
     async def remove_leftovers(_hass: Any) -> None:
         done.append("cleaned")
 
+    async def page(_hass: Any) -> None:
+        done.append("page")
+
     monkeypatch.setattr(xmeye, "async_remove_leftovers", remove_leftovers)
+    monkeypatch.setattr(xmeye, "async_setup_panel", page)
     hass = SimpleNamespace(http=SimpleNamespace(register_view=done.append))
     assert await xmeye.async_setup(hass, {})
     assert done[0] == "cleaned"
     assert isinstance(done[1], xmeye.XmeyeRecordingView)
     assert not done[1].requires_auth
+    assert done[2] == "page"
     done.clear()
 
     def closing(name: str) -> Any:
@@ -81,10 +86,20 @@ async def test_setup_and_unload_take_care_of_recordings(
         runtime_data=SimpleNamespace(
             playback=SimpleNamespace(async_close=closing("recording")),
             client=SimpleNamespace(close=closing("connection")),
-        )
+        ),
     )
     assert await xmeye.async_unload_entry(hass, entry)
     assert done == ["recording", "connection"]
+
+
+@pytest.fixture(autouse=True)
+def no_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave out the page, which needs a web server."""
+
+    async def show(_hass: Any) -> None:
+        pass
+
+    monkeypatch.setattr(xmeye, "async_show_panel", show)
 
 
 @pytest.fixture

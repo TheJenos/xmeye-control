@@ -28,6 +28,7 @@ from .coordinator import XmeyeConfigEntry, XmeyeCoordinator
 from .detection import MotionDetection
 from .entity import channel_device_id, channel_from_device_id, find_device
 from .mirage import async_get_detector
+from .panel import async_setup_panel, async_show_panel
 from .playback import async_remove_leftovers
 from .services import async_register_services
 from .views import XmeyeRecordingView
@@ -49,11 +50,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up what all recorders share."""
     await async_remove_leftovers(hass)
     hass.http.register_view(XmeyeRecordingView(hass))
+    await async_setup_panel(hass)
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: XmeyeConfigEntry) -> bool:
     """Set up XMEye from a config entry."""
+    # First, so that the page is there even while the recorder is not.
+    await async_show_panel(hass)
     coordinator = XmeyeCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
 

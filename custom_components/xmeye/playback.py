@@ -112,6 +112,8 @@ class RecordingPlayback:
     ) -> None:
         """Initialise the playback; nothing happens before async_start()."""
         self.token = secrets.token_hex()
+        # The recorder's time of the first picture; exact once it has started.
+        self.video_start = start
         self._hass = hass
         self._coordinator = coordinator
         self._filename = filename
@@ -154,14 +156,15 @@ class RecordingPlayback:
         )
         self.restart_idle_timer()
 
-    async def async_wait_started(self) -> None:
+    async def async_wait_started(self, timeout: float | None = START_TIMEOUT) -> None:
         """Wait until there is something to play; raise if there will not be.
 
         A slow recorder may need longer than this waits. The player then waits
-        for the playlist instead.
+        for the playlist instead. Without a timeout this ends once the recorder
+        sent something, failed or stayed silent for too long.
         """
         with suppress(TimeoutError):
-            async with asyncio.timeout(START_TIMEOUT):
+            async with asyncio.timeout(timeout):
                 await self._started.wait()
         if self._error is not None:
             raise PlaybackError(self._error)
@@ -306,6 +309,7 @@ class RecordingPlayback:
         Lengths that are a multiple of the time between key frames come out
         exactly. Other ones are off by less than that time, and do not add up.
         """
+        self.video_start = muxer.first_clock or self._start
         group = max(muxer.longest_group, 0.1)
         self._segment_seconds = group * max(2, math.ceil(SEGMENT_SECONDS / group))
         # The last one takes what is left, so that it always exists even if the

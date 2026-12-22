@@ -199,6 +199,8 @@ async def test_playlist_is_shorter_when_the_video_starts_late(setup: Setup) -> N
     lengths = [float(line[8:-1]) for line in lines if line.startswith("#EXTINF:")]
     assert sum(lengths) == pytest.approx(51)
     assert await played.async_file(f"{len(lengths) - 1}.m4s") is not None
+    # Known by the time it can be watched, for a clock next to the picture.
+    assert played.video_start == START + timedelta(seconds=9)
 
 
 async def test_segment_is_waited_for(
@@ -415,16 +417,25 @@ async def test_view(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
 
         monkeypatch.setattr(playback, "FILE_TIMEOUT", 0.05)
         assert await status(f"{url}/7.m4s") == 503  # not there yet
+        for wrong in (f"{url}/ffmpeg.m3u8", f"{url}/..%2F0.m4s"):
+            assert await status(wrong) == 404
         for wrong in (
-            f"{url}/ffmpeg.m3u8",
-            f"{url}/..%2F0.m4s",
             "entry/wrong/0.m4s",
             "entry/%C3%A9/0.m4s",
             f"other/{played.token}/0.m4s",
         ):
-            assert await status(wrong) == 404
+            assert await status(wrong) == 410
+
+        # Opening another recording ends requests that are waiting as well.
+        monkeypatch.setattr(playback, "FILE_TIMEOUT", 5)
+        waiting = asyncio.create_task(status(f"{url}/7.m4s"))
+        await asyncio.sleep(0.1)
+        assert not waiting.done()
+        await played.async_close()
+        assert await waiting == 410
+
         setup.entry.state = ConfigEntryState.NOT_LOADED
-        assert await status(f"{url}/0.m4s") == 404
+        assert await status(f"{url}/0.m4s") == 410
 
 
 @pytest.fixture

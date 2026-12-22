@@ -46,7 +46,8 @@ class XmeyeRecordingView(HomeAssistantView):
         """Serve one file, waiting for it while it is still being downloaded."""
         playback = self._playback(entry_id, token)
         if playback is None:
-            return web.Response(status=HTTPStatus.NOT_FOUND)
+            # Another recording took its place, most likely.
+            return web.Response(status=HTTPStatus.GONE)
         try:
             if filename == PLAYLIST:
                 playlist = await playback.async_playlist()
@@ -61,6 +62,9 @@ class XmeyeRecordingView(HomeAssistantView):
         except TimeoutError:
             # The player tries again after this, unlike after a 404.
             return web.Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
+        if self._playback(entry_id, token) is not playback:
+            # The same happened while this was waiting.
+            return web.Response(status=HTTPStatus.GONE)
         return web.Response(status=HTTPStatus.NOT_FOUND)
 
     def _playback(self, entry_id: str, token: str) -> RecordingPlayback | None:

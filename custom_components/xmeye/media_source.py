@@ -250,6 +250,37 @@ def _channel_name(cam: dict[str, Any], channel: int) -> str:
     return cam.get("title") or f"Channel {channel + 1}"
 
 
+def recording_span(
+    file: dict[str, Any], day: datetime
+) -> tuple[datetime, datetime, datetime] | None:
+    """Return the part of a search_recordings() entry that is within ``day``.
+
+    That is its start and end, and the start of the whole file, which can be on
+    the day before.
+
+    Returns None if there is no such part, for an entry missing the fields needed
+    to play it back at all, or whose times don't parse as ``TIME_FORMAT``.
+    """
+    begin_raw = file.get("BeginTime")
+    end_raw = file.get("EndTime")
+    if not file.get("FileName") or not begin_raw or not end_raw:
+        return None
+    try:
+        file_begin = datetime.strptime(begin_raw, TIME_FORMAT)  # noqa: DTZ007
+        end = datetime.strptime(end_raw, TIME_FORMAT)  # noqa: DTZ007
+    except ValueError:
+        return None
+    begin = max(file_begin, day)
+    end = min(end, day + timedelta(days=1))
+    return (begin, end, file_begin) if begin < end else None
+
+
+def piece_end(start: datetime, end: datetime) -> datetime:
+    """Return where to end a piece that starts at ``start``, of what ends at ``end``."""
+    stop = start + RECORDING_CHUNK
+    return end if end - stop < SHORTEST_CHUNK else stop
+
+
 def _chunks_for(
     file: dict[str, Any], day: datetime
 ) -> list[tuple[datetime, datetime, datetime]]:
@@ -257,32 +288,13 @@ def _chunks_for(
 
     Each is a start, an end, and the time to request it from. A file can run past
     midnight; only the part within ``day`` is returned.
-
-    Returns an empty list for an entry missing the fields needed to play it
-    back at all, or whose times don't parse as ``TIME_FORMAT``.
     """
-    filename = file.get("FileName")
-    begin_raw = file.get("BeginTime")
-    end_raw = file.get("EndTime")
-    if not filename or not begin_raw or not end_raw:
+    if (span := recording_span(file, day)) is None:
         return []
-    try:
-        begin = datetime.strptime(begin_raw, TIME_FORMAT)  # noqa: DTZ007
-        end = datetime.strptime(end_raw, TIME_FORMAT)  # noqa: DTZ007
-    except ValueError:
-        return []
-    file_begin = begin
-    begin = max(begin, day)
-    end = min(end, day + timedelta(days=1))
-    if end <= begin:
-        return []
-
+    cursor, end, file_begin = span
     chunks: list[tuple[datetime, datetime, datetime]] = []
-    cursor = begin
     while cursor < end:
-        chunk_end = cursor + RECORDING_CHUNK
-        if end - chunk_end < SHORTEST_CHUNK:
-            chunk_end = end
+        chunk_end = piece_end(cursor, end)
         chunks.append((cursor, chunk_end, max(cursor - CHUNK_LEAD, file_begin)))
         cursor = chunk_end
     return chunks
